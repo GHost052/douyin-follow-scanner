@@ -1,118 +1,44 @@
 //! 报告生成：report.html + 三个 CSV。
-
 use std::sync::Arc;
-
 use serde_json::Value;
-
 use crate::state::AppState;
-
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;") }
+fn cell(s: &str) -> String { format!("\"{}\"", s.replace('"', "\"\"")) }
+fn s(v: &Value, k: &str) -> String { v.get(k).and_then(Value::as_str).unwrap_or("").to_string() }
+fn n(v: &Value, k: &str) -> String {
+    match v.get(k) { Some(Value::Number(x)) => x.to_string(), Some(Value::String(t)) => t.clone(), _ => String::new() }
 }
-
-fn csv_cell(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
-fn s(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
-}
-
-fn n(v: &Value, key: &str) -> String {
-    match v.get(key) {
-        Some(Value::Number(num)) => num.to_string(),
-        Some(Value::String(t)) => t.clone(),
-        _ => String::new(),
+fn id_of(v: &Value) -> String { let u = s(v, "uid"); if u.is_empty() { s(v, "secUid") } else { u } }
+fn write_csv(path: &std::path::Path, head: &str, rows: &[&Value], cols: &[&str]) -> Result<(), String> {
+    let mut csv = String::from(head);
+    for r in rows {
+        let cells: Vec<String> = cols.iter().map(|c| cell(&match *c {
+            "uid" => id_of(r),
+            "days" | "awemeCount" => n(r, c),
+            _ => s(r, c),
+        })).collect(); csv.push_str(&cells.join(",")); csv.push('\n');
     }
+    std::fs::write(path, csv).map_err(|e| e.to_string())
 }
-
 pub fn write_reports(state: &Arc<AppState>) -> Result<(), String> {
-    let rows = state.derive_rows();
-    let stale_days = state.cfg().stale_days;
-
+    let rows = state.derive_rows(); let cfg = state.cfg(); let stale_days = cfg.stale_days; let out = cfg.out_dir;
     let mut stale: Vec<&Value> = rows.iter().filter(|r| r["status"] == "stale").collect();
-    stale.sort_by(|a, b| {
-        b.get("days").and_then(Value::as_i64).unwrap_or(0)
-            .cmp(&a.get("days").and_then(Value::as_i64).unwrap_or(0))
-    });
-    let errors: Vec<&Value> = rows.iter().filter(|r| r["status"] == "error").collect();
-    let active_count = rows.iter().filter(|r| r["status"] == "active").count();
-    let pending_count = rows.iter().filter(|r| r["status"] == "pending").count();
-
-    // ---- CSV ----
-    let mut csv = String::from("\u{feff}账号名,账号ID,账号URL,最后更新日期,距今天数,作品数\n");
-    for r in &stale {
-        csv.push_str(&format!(
-            "{},{},{},{},{},{}\n",
-            csv_cell(&s(r, "nickname")),
-            csv_cell(&if s(r, "uid").is_empty() { s(r, "secUid") } else { s(r, "uid") }),
-            csv_cell(&s(r, "homeUrl")),
-            csv_cell(&s(r, "lastPostDate")),
-            csv_cell(&n(r, "days")),
-            csv_cell(&n(r, "awemeCount")),
-        ));
-    }
-    std::fs::write(state.cfg().out_dir.join("stale_accounts.csv"), csv).map_err(|e| e.to_string())?;
-
-    let mut csv = String::from("\u{feff}账号名,账号ID,账号URL,异常原因\n");
-    for r in &errors {
-        csv.push_str(&format!(
-            "{},{},{},{}\n",
-            csv_cell(&s(r, "nickname")),
-            csv_cell(&if s(r, "uid").is_empty() { s(r, "secUid") } else { s(r, "uid") }),
-            csv_cell(&s(r, "homeUrl")),
-            csv_cell(&s(r, "note")),
-        ));
-    }
-    std::fs::write(state.cfg().out_dir.join("error_accounts.csv"), csv).map_err(|e| e.to_string())?;
-
-    let mut csv = String::from("\u{feff}账号名,账号ID,账号URL,最后更新日期,距今天数,状态,作品数\n");
-    for r in &rows {
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{}\n",
-            csv_cell(&s(r, "nickname")),
-            csv_cell(&if s(r, "uid").is_empty() { s(r, "secUid") } else { s(r, "uid") }),
-            csv_cell(&s(r, "homeUrl")),
-            csv_cell(&s(r, "lastPostDate")),
-            csv_cell(&n(r, "days")),
-            csv_cell(&s(r, "status")),
-            csv_cell(&n(r, "awemeCount")),
-        ));
-    }
-    std::fs::write(state.cfg().out_dir.join("all_accounts.csv"), csv).map_err(|e| e.to_string())?;
-
-    // ---- HTML ----
-    let tr_stale: String = stale
-        .iter()
-        .map(|a| {
-            format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
-                 <td><a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">打开主页</a></td></tr>",
-                esc(&s(a, "nickname")),
-                esc(&if s(a, "uid").is_empty() { s(a, "secUid") } else { s(a, "uid") }),
-                esc(&s(a, "lastPostDate")),
-                n(a, "days"),
-                n(a, "awemeCount"),
-                esc(&s(a, "homeUrl")),
-            )
-        })
-        .collect();
-
-    let tr_err: String = errors
-        .iter()
-        .map(|a| {
-            format!(
-                "<tr><td>{}</td><td>{}</td><td>{}</td>\
-                 <td><a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">打开主页</a></td></tr>",
-                esc(&s(a, "nickname")),
-                esc(&if s(a, "uid").is_empty() { s(a, "secUid") } else { s(a, "uid") }),
-                esc(&s(a, "note")),
-                esc(&s(a, "homeUrl")),
-            )
-        })
-        .collect();
-
-    let html = format!(
+    stale.sort_by(|a, b| b["days"].as_i64().unwrap_or(0).cmp(&a["days"].as_i64().unwrap_or(0)));
+    let errors: Vec<&Value> = rows.iter().filter(|r| r["status"] == "error").collect(); let count = |st: &str| rows.iter().filter(|r| r["status"] == st).count();
+    write_csv(&out.join("stale_accounts.csv"), "\u{feff}账号名,账号ID,账号URL,最后更新日期,距今天数,作品数\n",
+        &stale, &["nickname", "uid", "homeUrl", "lastPostDate", "days", "awemeCount"])?;
+    write_csv(&out.join("error_accounts.csv"), "\u{feff}账号名,账号ID,账号URL,异常原因\n",
+        &errors, &["nickname", "uid", "homeUrl", "note"])?;
+    let all: Vec<&Value> = rows.iter().collect(); write_csv(&out.join("all_accounts.csv"), "\u{feff}账号名,账号ID,账号URL,最后更新日期,距今天数,状态,作品数\n",
+        &all, &["nickname", "uid", "homeUrl", "lastPostDate", "days", "status", "awemeCount"])?;
+    let tr_stale: String = stale.iter().map(|a| format!(
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+         <td><a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">打开主页</a></td></tr>",
+        esc(&s(a, "nickname")), esc(&id_of(a)), esc(&s(a, "lastPostDate")), n(a, "days"), n(a, "awemeCount"), esc(&s(a, "homeUrl"))
+    )).collect(); let tr_err: String = errors.iter().map(|a| format!(
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td><a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">打开主页</a></td></tr>",
+        esc(&s(a, "nickname")), esc(&id_of(a)), esc(&s(a, "note")), esc(&s(a, "homeUrl"))
+    )).collect(); let none = |cols: usize| format!("<tr><td colspan=\"{cols}\" style=\"text-align:center;color:#6b7280\">无</td></tr>"); let html = format!(
         r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0"><title>抖音关注账号活跃度报告</title>
 <style>body{{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:#f5f6f8;color:#1f2328;margin:0;padding:28px}}
@@ -140,16 +66,9 @@ a{{color:#2f6feb;text-decoration:none}}tr:last-child td{{border-bottom:none}}</s
 <table><thead><tr><th>账号名</th><th>账号ID</th><th>异常原因</th><th>主页</th></tr></thead>
 <tbody>{tr_err}</tbody></table>
 </div></body></html>"#,
-        stale_days = stale_days,
-        total = rows.len(),
-        n_stale = stale.len(),
-        n_active = active_count,
-        n_err = errors.len(),
-        n_pending = pending_count,
-        tr_stale = if tr_stale.is_empty() { "<tr><td colspan=\"6\" style=\"text-align:center;color:#6b7280\">无</td></tr>".to_string() } else { tr_stale },
-        tr_err = if tr_err.is_empty() { "<tr><td colspan=\"4\" style=\"text-align:center;color:#6b7280\">无</td></tr>".to_string() } else { tr_err },
-    );
-
-    std::fs::write(state.cfg().out_dir.join("report.html"), html).map_err(|e| e.to_string())?;
-    Ok(())
+        stale_days = stale_days, total = rows.len(), n_stale = stale.len(),
+        n_active = count("active"), n_err = errors.len(), n_pending = count("pending"),
+        tr_stale = if tr_stale.is_empty() { none(6) } else { tr_stale },
+        tr_err = if tr_err.is_empty() { none(4) } else { tr_err },
+    ); std::fs::write(out.join("report.html"), html).map_err(|e| e.to_string())
 }
