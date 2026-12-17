@@ -83,11 +83,21 @@ fn port_file(dir: &str) -> std::path::PathBuf {
 fn read_saved_port(dir: &str) -> Option<u16> {
     std::fs::read_to_string(port_file(dir)).ok()?.split_whitespace().next()?.parse().ok()
 }
-fn read_saved_mode(dir: &str) -> Option<bool> {
-    let text = std::fs::read_to_string(port_file(dir)).ok()?; let mut it = text.split_whitespace();
-    let _port = it.next()?; match it.next()? { "h" => Some(true), "g" => Some(false), _ => None }
+fn save_port(dir: &str, port: u16) { let _ = std::fs::write(port_file(dir), port.to_string()); }
+fn close_stale_instance(dir: &str) {
+    let Some(port) = read_saved_port(dir) else { return };
+    if !port_alive(port) { clear_port(dir); return; }
+    if let Ok(body) = http_get(&format!("http://127.0.0.1:{port}/json/version")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+                if let Ok(cdp) = Cdp::connect(ws) { let _ = cdp.send_timeout("Browser.close", json!({}), None, Duration::from_secs(3)); }
+            }
+        }
+    }
+    for _ in 0..20 { thread::sleep(Duration::from_millis(200)); if !port_alive(port) { break; } }
+    if port_alive(port) { force_kill_by_port(port); }
+    clear_port(dir);
 }
-fn save_port(dir: &str, port: u16, headless: bool) { let _ = std::fs::write(port_file(dir), format!("{port} {}", if headless { "h" } else { "g" })); }
 fn clear_port(dir: &str) { let _ = std::fs::remove_file(port_file(dir)); }
 fn ensure_profile_free(dir: &str) {
     let d = std::path::Path::new(dir); let lock = d.join("lockfile");
@@ -218,6 +228,10 @@ impl Page {
         }
         Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
     }
+    pub fn eval_quick(&self, expression: &str) -> String {
+        self.cdp.send_timeout("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true }), Some(&self.session_id), Duration::from_secs(3))
+            .ok().and_then(|v| v.get("result").and_then(|r| r.get("value")).and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
+    }
     pub fn goto(&self, url: &str) {
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new())); let d = Arc::clone(&done); self.cdp.on("Page.loadEventFired", &self.session_id, move |_| {
             let (m, c) = &*d; *m.lock().unwrap() = true; c.notify_all();
@@ -232,14 +246,13 @@ pub struct Browser {
     pub cdp: Arc<Cdp>,
     pub port: u16,
     pub version: String,
-    pub reused: bool,
     user_data_dir: String,
 }
 impl Browser {
     pub fn launch(channel: &str, executable: Option<&str>, headless: bool, user_data_dir: &str) -> Result<Self, String> {
         let abs = if std::path::Path::new(user_data_dir).is_relative() { std::env::current_dir().ok().map(|c| c.join(user_data_dir)) } else { None };
         let user_data_dir: &str = abs.as_ref().and_then(|p| p.to_str()).unwrap_or(user_data_dir);
-        if let Some(b) = Self::try_reuse(user_data_dir, headless) { return Ok(b); }
+        close_stale_instance(user_data_dir);
         ensure_profile_free(user_data_dir);
         match Self::launch_once(channel, executable, headless, user_data_dir) {
             Ok(b) => Ok(b),
@@ -249,30 +262,6 @@ impl Browser {
                     .map_err(|second| format!("{second}\n（首次尝试失败：{first}）"))
             }
         }
-    }
-    fn try_reuse(dir: &str, want_headless: bool) -> Option<Self> {
-        let port = read_saved_port(dir)?;
-        if !port_alive(port) {
-            clear_port(dir);
-            return None;
-        }
-        let body = http_get(&format!("http://127.0.0.1:{port}/json/version")).ok()?; let v: Value = serde_json::from_str(&body).ok()?;
-        let ws = v.get("webSocketDebuggerUrl").and_then(Value::as_str)?.to_string(); let ua = v.get("User-Agent").and_then(Value::as_str).unwrap_or("");
-        let version = v.get("Browser").and_then(Value::as_str).unwrap_or("").to_string();
-        let is_headless = read_saved_mode(dir).unwrap_or_else(|| ua.contains("Headless"));
-        if is_headless != want_headless {
-            if let Ok(cdp) = Cdp::connect(&ws) {
-                let _ = cdp.send_timeout("Browser.close", json!({}), None, Duration::from_secs(3));
-            }
-            for _ in 0..12 {
-                thread::sleep(Duration::from_millis(250));
-                if !port_alive(port) { break; }
-            }
-            if port_alive(port) { force_kill_by_port(port); }
-            clear_port(dir);
-            return None;
-        }
-        Some(Browser { proc: None, cdp: Cdp::connect(&ws).ok()?, port, version, reused: true, user_data_dir: dir.to_string() })
     }
     fn launch_once(channel: &str, executable: Option<&str>, headless: bool, dir: &str) -> Result<Self, String> {
         let exe = find_browser(channel, executable).ok_or("未找到 Edge 或 Chrome，请先安装其中之一")?;
@@ -329,7 +318,7 @@ impl Browser {
                 format!("浏览器输出：{tail}")
             }));
         }
-        save_port(dir, port, headless); Ok(Browser { proc: Some(proc), cdp: Cdp::connect(&ws_url)?, port, version, reused: false, user_data_dir: dir.to_string() })
+        save_port(dir, port); Ok(Browser { proc: Some(proc), cdp: Cdp::connect(&ws_url)?, port, version, user_data_dir: dir.to_string() })
     }
     pub fn new_page(&self) -> Result<Page, String> {
         let target = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None)?;
@@ -367,6 +356,9 @@ impl Browser {
         if let Some(p) = self.proc.as_mut() { let _ = p.kill(); }
         if read_saved_port(&self.user_data_dir) == Some(self.port) { clear_port(&self.user_data_dir); }
     }
+}
+impl Drop for Browser {
+    fn drop(&mut self) { self.close(); }
 }
 pub fn http_get(url: &str) -> Result<String, String> {
     let rest = url.strip_prefix("http://").ok_or("只支持 http://")?; let (host_port, path) = match rest.find('/') {

@@ -46,7 +46,7 @@ pub struct Latest {
 fn js_str(s: &str) -> String { serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()) }
 pub fn open_session<F: Fn(&str, &str)>(cfg: &Config, headless: bool, log: F, wait_login: Duration) -> Result<Session, String> {
     let profile = cfg.out_dir.join("profile").to_string_lossy().to_string(); let mut browser = Browser::launch(&cfg.channel, None, headless, &profile)?;
-    log(&format!("浏览器已就绪（{}）{}", browser.version, if browser.reused { "，复用了上次遗留的实例" } else { "" }), ""); let page = browser.new_page()?;
+    log(&format!("浏览器已就绪（{}）", browser.version), ""); let page = browser.new_page()?;
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None)); {
         let cap = Arc::clone(&captured); browser.watch_requests(&page, move |url| {
             if url.contains(FOLLOWING_API) {
@@ -122,8 +122,10 @@ impl Session {
         parts.retain(|p| !["count=", "offset=", "max_time=", "min_time=", "is_top="].iter().any(|x| p.starts_with(x))); parts.push("count=20".into());
         parts.push(format!("offset={offset}")); parts.push("max_time=0".into()); parts.push("min_time=0".into()); parts.push("is_top=0".into());
         let url = format!("{FOLLOWING_API}?{}", parts.join("&")); let expr = format!(r#"(async () => {{
-  const resp = await fetch({url}, {{ credentials: 'include' }});
-  const text = await resp.text(); let j; try {{ j = JSON.parse(text); }} catch (e) {{ return {{ blocked: true, len: text.length, status: resp.status, text: text.replace(/\s+/g, ' ').slice(0, 100) }}; }}
+  let resp, text;
+  try {{ resp = await fetch({url}, {{ credentials: 'include', signal: AbortSignal.timeout(20000) }}); text = await resp.text(); }}
+  catch (e) {{ return {{ blocked: true, len: 0, status: 0, text: '请求超时/异常: ' + String(e).slice(0, 60) }}; }}
+  let j; try {{ j = JSON.parse(text); }} catch (e) {{ return {{ blocked: true, len: text.length, status: resp.status, text: text.replace(/\s+/g, ' ').slice(0, 100) }}; }}
   return {{ sc: j.status_code, has_more: j.has_more, total: j.total,
     list: (j.followings || []).map(x => ({{ sec: x.sec_uid, uid: String(x.uid || ''), nick: x.nickname,
       aweme_count: x.aweme_count,
@@ -131,7 +133,10 @@ impl Session {
 }})()"#, url = js_str(&url));
         let empty = |err: Option<String>, blocked: bool| ListPage { blocked, block_detail: String::new(), error: err, sc: 0, has_more: false, total: 0, list: vec![] };
         match self.page.evaluate(&expr) {
-            Err(e) => empty(Some(e), false),
+            Err(e) => {
+                let w = self.page.eval_quick("location.href + ' ｜ ' + document.title");
+                empty(Some(if w.is_empty() { e } else { format!("{e}（当前页面：{w}）") }), false)
+            }
             Ok(Value::Null) => empty(Some("空响应".into()), false),
             Ok(v) => {
                 if v.get("blocked").and_then(Value::as_bool).unwrap_or(false) {
@@ -157,8 +162,10 @@ impl Session {
     }
     pub fn fetch_latest(&self, sec_uid: &str) -> Latest {
         let url = format!("{AWEME_QUERY}{sec_uid}{AWEME_TAIL}"); let expr = format!(r#"(async () => {{
-  const resp = await fetch({url}, {{ credentials: 'include' }});
-  const text = await resp.text(); let j; try {{ j = JSON.parse(text); }} catch (e) {{ return {{ blocked: true, len: text.length }}; }}
+  let resp, text;
+  try {{ resp = await fetch({url}, {{ credentials: 'include', signal: AbortSignal.timeout(15000) }}); text = await resp.text(); }}
+  catch (e) {{ return {{ err: '请求超时/异常: ' + String(e).slice(0, 50) }}; }}
+  let j; try {{ j = JSON.parse(text); }} catch (e) {{ return {{ blocked: true, len: text.length }}; }}
   const arr = j.aweme_list || [];
   const ts = arr.map(a => a.create_time).filter(Boolean);
   return {{ sc: j.status_code, n: arr.length, newest: ts.length ? Math.max(...ts) : null }};
@@ -168,6 +175,7 @@ impl Session {
             Err(e) => empty(Some(e), false),
             Ok(Value::Null) => empty(Some("空响应".into()), false),
             Ok(v) => {
+                if let Some(err) = v.get("err").and_then(Value::as_str) { return empty(Some(err.to_string()), false); }
                 if v.get("blocked").and_then(Value::as_bool).unwrap_or(false) { return empty(None, true); }
                 Latest {
                     blocked: false, error: None,
