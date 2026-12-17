@@ -63,7 +63,13 @@ fn run_window(state: Arc<AppState>, port: u16) {
             ..
         } = event
         {
-            state.stopped.store(true, Ordering::SeqCst); state.paused.store(false, Ordering::SeqCst); *control_flow = ControlFlow::Exit;
+            state.log("正在退出，清理浏览器进程与资源…", "");
+            state.stopped.store(true, Ordering::SeqCst); state.paused.store(false, Ordering::SeqCst); state.unfollow_stop.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            { let db = state.db.lock().unwrap(); let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); }
+            cdp::cleanup_all(&state.cfg().out_dir);
+            state.log("已清理进程与资源，退出", "ok");
+            std::process::exit(0);
         }
     });
 }

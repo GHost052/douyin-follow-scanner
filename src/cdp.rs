@@ -120,6 +120,42 @@ fn kill_browsers_using_profile(dir: &str) {
     #[cfg(not(windows))]
     { let _ = Command::new("pkill").arg("-f").arg(dir).output(); }
 }
+/// 退出时清理本应用启动的所有浏览器进程与临时文件。
+pub fn cleanup_all(out_dir: &std::path::Path) {
+    let out_dir = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let profile = out_dir.join("profile").to_string_lossy().to_string();
+    let mut need_sweep = false;
+    if let Some(port) = read_saved_port(&profile) {
+        if port_alive(port) {
+            if let Ok(body) = http_get(&format!("http://127.0.0.1:{port}/json/version")) {
+                if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                    if let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+                        if let Ok(cdp) = Cdp::connect(ws) { let _ = cdp.send_timeout("Browser.close", json!({}), None, Duration::from_secs(2)); }
+                    }
+                }
+            }
+            for _ in 0..20 { thread::sleep(Duration::from_millis(150)); if !port_alive(port) { break; } }
+            if port_alive(port) { force_kill_by_port(port); thread::sleep(Duration::from_millis(300)); }
+            if port_alive(port) { need_sweep = true; }
+        }
+        clear_port(&profile);
+    }
+    remove_stale_locks(&profile);
+    if !need_sweep { return; }
+    #[cfg(windows)]
+    {
+        let wv = out_dir.join("webview2").to_string_lossy().to_string();
+        let esc = |x: &str| x.replace('\'', "''");
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter \"name='msedge.exe' or name='chrome.exe' or name='msedgewebview2.exe'\" -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.CommandLine -like '*{}*' -or $_.CommandLine -like '*{}*' }} | \
+             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            esc(&profile), esc(&wv));
+        let _ = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output();
+    }
+    #[cfg(not(windows))]
+    { let _ = Command::new("pkill").arg("-f").arg(&profile).output(); }
+}
 pub struct Cdp {
     tx: Sender<Message>,
     next_id: AtomicU64,
