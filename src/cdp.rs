@@ -262,7 +262,7 @@ impl Browser {
             "--disable-extensions".into(), "--disable-component-extensions-with-background-pages".into(), "--disable-component-update".into(), "--disable-default-apps".into(),
         ];
         if headless {
-            args.push("--headless=new".into()); args.push("--disable-gpu".into()); args.push("--blink-settings=imagesEnabled=false".into());
+            args.push("--headless=new".into()); args.push("--disable-gpu".into());
             args.push("--in-process-gpu".into()); args.push("--enable-features=NetworkServiceInProcess2".into());
         } else { args.push("--start-maximized".into()); }
         args.push("about:blank".into()); let mut cmd = Command::new(&exe); cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());

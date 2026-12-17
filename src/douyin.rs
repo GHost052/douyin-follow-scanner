@@ -29,6 +29,7 @@ pub struct FollowAccount {
 }
 pub struct ListPage {
     pub blocked: bool,
+    pub block_detail: String,
     pub error: Option<String>,
     pub sc: i64,
     pub has_more: bool,
@@ -122,20 +123,24 @@ impl Session {
         parts.push(format!("offset={offset}")); parts.push("max_time=0".into()); parts.push("min_time=0".into()); parts.push("is_top=0".into());
         let url = format!("{FOLLOWING_API}?{}", parts.join("&")); let expr = format!(r#"(async () => {{
   const resp = await fetch({url}, {{ credentials: 'include' }});
-  const text = await resp.text(); let j; try {{ j = JSON.parse(text); }} catch (e) {{ return {{ blocked: true, len: text.length }}; }}
+  const text = await resp.text(); let j; try {{ j = JSON.parse(text); }} catch (e) {{ return {{ blocked: true, len: text.length, status: resp.status, text: text.replace(/\s+/g, ' ').slice(0, 100) }}; }}
   return {{ sc: j.status_code, has_more: j.has_more, total: j.total,
     list: (j.followings || []).map(x => ({{ sec: x.sec_uid, uid: String(x.uid || ''), nick: x.nickname,
       aweme_count: x.aweme_count,
       avatar: (x.avatar_thumb && x.avatar_thumb.url_list && x.avatar_thumb.url_list[0]) || '' }})) }};
 }})()"#, url = js_str(&url));
-        let empty = |err: Option<String>, blocked: bool| ListPage { blocked, error: err, sc: 0, has_more: false, total: 0, list: vec![] };
+        let empty = |err: Option<String>, blocked: bool| ListPage { blocked, block_detail: String::new(), error: err, sc: 0, has_more: false, total: 0, list: vec![] };
         match self.page.evaluate(&expr) {
             Err(e) => empty(Some(e), false),
             Ok(Value::Null) => empty(Some("空响应".into()), false),
             Ok(v) => {
-                if v.get("blocked").and_then(Value::as_bool).unwrap_or(false) { return empty(None, true); }
+                if v.get("blocked").and_then(Value::as_bool).unwrap_or(false) {
+                    let status = v.get("status").and_then(Value::as_i64).unwrap_or(0);
+                    let text = v.get("text").and_then(Value::as_str).unwrap_or("");
+                    return ListPage { blocked: true, block_detail: format!("HTTP {status}｜{text}"), ..empty(None, true) };
+                }
                 ListPage {
-                    blocked: false, error: None,
+                    blocked: false, block_detail: String::new(), error: None,
                     sc: v.get("sc").and_then(Value::as_i64).unwrap_or(0),
                     has_more: v.get("has_more").and_then(Value::as_bool).unwrap_or(false),
                     total: v.get("total").and_then(Value::as_i64).unwrap_or(0),

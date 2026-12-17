@@ -75,8 +75,9 @@ fn load_cache(state: &Arc<AppState>) -> Cached {
     let done = meta.get("done").and_then(Value::as_bool).unwrap_or(false); out.total = meta.get("total").and_then(Value::as_i64).unwrap_or(0); out.done = done;
     if done && age < 86400 {
         out.skip_fetch = true;
-    } else if !done && age < 21600 {
+    } else if !done && age < 7 * 86400 {
         out.offset = meta.get("offset").and_then(Value::as_i64).unwrap_or(0);
+        if out.offset > 0 { state.log(&format!("从上次中断处继续读取关注列表：已有 {} 个，offset={}", out.accounts.len(), out.offset), ""); }
     } else {
         out.accounts.clear(); out.offset = 0; out.full_read = true; state.log(&format!("距上次读取关注列表已 {} 小时，重新完整读取", age.max(0) / 3600), "");
     }
@@ -103,29 +104,34 @@ fn fetch_following_list(state: &Arc<AppState>, session: &Session) -> Result<List
     }
     let mut offset = cache.offset; let mut total = cache.total; let mut done = false; let mut page_no = offset / 20;
     let mut seen: HashSet<String> = accounts.iter().map(|a| a.sec.clone()).collect();
-    let (max_retry, retry_wait) = (state.cfg().retry_max, state.cfg().list_retry_wait_sec); loop {
-        if !wait_pause(state) { break; }
+    let max_retry = state.cfg().retry_max.max(1);
+    let (mut dmin, mut dmax) = (4000u32, 8000u32); let mut stopped_by_user = false; let mut gave_up = false;
+    loop {
+        if !wait_pause(state) { stopped_by_user = true; break; }
         page_no += 1; let mut r = session.list_page(offset); let mut attempt = 0;
         while attempt < max_retry && (r.blocked || r.error.is_some() || r.sc != 0) {
-            attempt += 1; state.log(&format!("关注列表被限流，第 {attempt}/{max_retry} 次重试（等待 {} 分钟）", retry_wait / 60), "warn"); state.update(|p| p.status = "waiting".into());
-            let ok = wait_secs(state, retry_wait, Some(&|s| {
+            attempt += 1; let wait_s: u64 = match attempt { 1 => 60, 2 => 300, _ => 900 };
+            let why = if r.blocked { format!("接口限流{}", if r.block_detail.is_empty() { String::new() } else { format!("（{}）", r.block_detail) }) }
+                else if let Some(e) = &r.error { format!("请求出错：{e}") } else { format!("接口码 {}", r.sc) };
+            state.log(&format!("关注列表第 {page_no} 页失败：{why}；第 {attempt}/{max_retry} 次重试，等待 {} 分钟", wait_s / 60), "warn");
+            state.update(|p| p.status = "waiting".into());
+            let ok = wait_secs(state, wait_s, Some(&|s| {
                 format!("关注列表被限流，第 {attempt}/{max_retry} 次重试｜{} 后自动重试", fmt_duration(s))
             })); state.update(|p| { p.wait_text.clear(); p.status = "running".into(); });
-            if !ok { break; }
+            if !ok { stopped_by_user = true; break; }
             r = session.list_page(offset);
         }
+        if stopped_by_user { break; }
         if r.blocked || r.error.is_some() || r.sc != 0 {
-            state.log(&format!("列表页重试 {max_retry} 次后仍失败，停止拉取"), "warn"); break;
+            gave_up = true; break;
         }
+        if attempt > 0 { dmin = (dmin * 2).min(20000); dmax = (dmax * 2).min(35000); }
         if r.total > 0 { total = r.total; }
         let n = r.list.len();
         for a in r.list {
             if seen.insert(a.sec.clone()) { accounts.push(a); }
         }
         state.update(|p| p.current_account = format!("获取关注列表中… {}/{}", accounts.len(), total));
-        if page_no % 10 == 0 {
-            state.log(&format!("已获取 {}/{}", accounts.len(), total), ""); save_cache(state, &accounts, offset, total, false);
-        }
         if !r.has_more {
             done = true; break;
         }
@@ -134,9 +140,15 @@ fn fetch_following_list(state: &Arc<AppState>, session: &Session) -> Result<List
             done = true; break;
         }
         if page_no > 1500 { break; }
-        thread::sleep(Duration::from_millis(rnd(1500, 3000) as u64));
+        if page_no % 5 == 0 { save_cache(state, &accounts, offset, total, false); }
+        if page_no % 10 == 0 { state.log(&format!("已获取 {}/{}", accounts.len(), total), ""); }
+        thread::sleep(Duration::from_millis(rnd(dmin, dmax) as u64));
     }
-    save_cache(state, &accounts, offset, total, done); state.log(&format!("关注列表获取完成：累计 {} 个", accounts.len()), "");
+    save_cache(state, &accounts, offset, total, done);
+    if gave_up {
+        return Err(format!("关注列表被限流，已保存 {} 个（未完成）。建议 1~2 小时后再点「开始扫描」，会从第 {} 个继续", accounts.len(), accounts.len()));
+    }
+    if done { state.log(&format!("关注列表获取完成：累计 {} 个", accounts.len()), ""); } else if stopped_by_user { state.log(&format!("已停止拉取关注列表：已保存 {} 个（未完成），下次会从中断处继续", accounts.len()), "warn"); } else { state.log(&format!("关注列表读取中断：已保存 {} 个（未完成）", accounts.len()), "warn"); }
     if done {
         if total > 0 && accounts.len() as i64 != total {
             state.log(&format!("接口报告关注数 {}，实际取到 {} 个（超过 1 万时接口只返回前 1 万），本次以实际取到的列表为准", total, accounts.len()), "warn");
@@ -304,5 +316,22 @@ mod tests {
         bulk_unfollowed(&db, &all, Some(12345)); assert_eq!(db.query_int("SELECT COUNT(*) FROM accounts WHERE unfollowed_at=12345", &[]), 1000);
         bulk_unfollowed(&db, &all, None); assert_eq!(db.query_int("SELECT COUNT(*) FROM accounts WHERE unfollowed_at IS NOT NULL", &[]), 0);
         bulk_unfollowed(&db, &[], Some(1)); drop(db); let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn resume_window_is_seven_days() {
+        use crate::config::Config;
+        let dir = std::env::temp_dir().join("dyc_test_resume"); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default(); cfg.out_dir = dir.clone();
+        let db = Db::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        let state = Arc::new(AppState::new(cfg, db));
+        let now = now_sec();
+        std::fs::write(dir.join("following_all.json"), json!([{ "sec": "S1", "uid": "1", "nick": "a", "aweme_count": 1, "avatar": "" }]).to_string()).unwrap();
+        std::fs::write(dir.join("following_meta.json"), json!({"offset":62,"total":100,"done":false,"updatedAt":now-3600}).to_string()).unwrap();
+        let c = load_cache(&state);
+        assert_eq!(c.offset, 62); assert_eq!(c.accounts.len(), 1); assert!(!c.skip_fetch && !c.full_read);
+        std::fs::write(dir.join("following_meta.json"), json!({"offset":62,"total":100,"done":false,"updatedAt":now-8*86400}).to_string()).unwrap();
+        let c2 = load_cache(&state);
+        assert_eq!(c2.offset, 0); assert!(c2.full_read); assert!(c2.accounts.is_empty());
+        drop(state); let _ = std::fs::remove_dir_all(&dir);
     }
 }
