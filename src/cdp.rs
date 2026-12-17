@@ -31,6 +31,26 @@ pub fn find_browser(channel: &str, explicit: Option<&str>) -> Option<String> {
     }
     None
 }
+fn browser_version(exe: &str) -> Option<String> {
+    let dir = std::path::Path::new(exe).parent()?; let mut best: Option<(Vec<u64>, String)> = None;
+    for e in std::fs::read_dir(dir).ok()? {
+        let Ok(e) = e else { continue }; let name = e.file_name().to_string_lossy().to_string();
+        let parts: Vec<&str> = name.split('.').collect();
+        if parts.len() < 3 { continue; }
+        let Some(nums) = parts.iter().map(|x| x.parse::<u64>().ok()).collect::<Option<Vec<u64>>>() else { continue };
+        if best.as_ref().map(|(b, _)| nums > *b).unwrap_or(true) { best = Some((nums, name)); }
+    }
+    best.map(|(_, n)| n)
+}
+fn clean_ua(channel: &str, exe: &str) -> Option<String> {
+    let ver = browser_version(exe)?;
+    let is_chrome = channel == "chrome" || exe.to_ascii_lowercase().contains("chrome");
+    Some(if is_chrome {
+        format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36")
+    } else {
+        format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{ver} Safari/537.36 Edg/{ver}")
+    })
+}
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(0)
 }
@@ -61,9 +81,13 @@ fn port_file(dir: &str) -> std::path::PathBuf {
     let d = std::path::Path::new(dir); d.parent().unwrap_or(d).join("browser.port")
 }
 fn read_saved_port(dir: &str) -> Option<u16> {
-    std::fs::read_to_string(port_file(dir)).ok()?.trim().parse().ok()
+    std::fs::read_to_string(port_file(dir)).ok()?.split_whitespace().next()?.parse().ok()
 }
-fn save_port(dir: &str, port: u16) { let _ = std::fs::write(port_file(dir), port.to_string()); }
+fn read_saved_mode(dir: &str) -> Option<bool> {
+    let text = std::fs::read_to_string(port_file(dir)).ok()?; let mut it = text.split_whitespace();
+    let _port = it.next()?; match it.next()? { "h" => Some(true), "g" => Some(false), _ => None }
+}
+fn save_port(dir: &str, port: u16, headless: bool) { let _ = std::fs::write(port_file(dir), format!("{port} {}", if headless { "h" } else { "g" })); }
 fn clear_port(dir: &str) { let _ = std::fs::remove_file(port_file(dir)); }
 fn ensure_profile_free(dir: &str) {
     let d = std::path::Path::new(dir); let lock = d.join("lockfile");
@@ -235,7 +259,8 @@ impl Browser {
         let body = http_get(&format!("http://127.0.0.1:{port}/json/version")).ok()?; let v: Value = serde_json::from_str(&body).ok()?;
         let ws = v.get("webSocketDebuggerUrl").and_then(Value::as_str)?.to_string(); let ua = v.get("User-Agent").and_then(Value::as_str).unwrap_or("");
         let version = v.get("Browser").and_then(Value::as_str).unwrap_or("").to_string();
-        if ua.contains("Headless") != want_headless {
+        let is_headless = read_saved_mode(dir).unwrap_or_else(|| ua.contains("Headless"));
+        if is_headless != want_headless {
             if let Ok(cdp) = Cdp::connect(&ws) {
                 let _ = cdp.send_timeout("Browser.close", json!({}), None, Duration::from_secs(3));
             }
@@ -264,6 +289,7 @@ impl Browser {
         if headless {
             args.push("--headless=new".into()); args.push("--disable-gpu".into());
             args.push("--in-process-gpu".into()); args.push("--enable-features=NetworkServiceInProcess2".into());
+            if let Some(ua) = clean_ua(channel, &exe) { args.push(format!("--user-agent={ua}")); }
         } else { args.push("--start-maximized".into()); }
         args.push("about:blank".into()); let mut cmd = Command::new(&exe); cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(windows)]
@@ -303,7 +329,7 @@ impl Browser {
                 format!("浏览器输出：{tail}")
             }));
         }
-        save_port(dir, port); Ok(Browser { proc: Some(proc), cdp: Cdp::connect(&ws_url)?, port, version, reused: false, user_data_dir: dir.to_string() })
+        save_port(dir, port, headless); Ok(Browser { proc: Some(proc), cdp: Cdp::connect(&ws_url)?, port, version, reused: false, user_data_dir: dir.to_string() })
     }
     pub fn new_page(&self) -> Result<Page, String> {
         let target = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None)?;
