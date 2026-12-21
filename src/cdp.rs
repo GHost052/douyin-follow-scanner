@@ -308,7 +308,6 @@ impl Browser {
             "--disable-blink-features=AutomationControlled".into(), "--disable-features=Translate,MediaRouter".into(),
             "--disable-background-networking".into(), "--disable-sync".into(), "--metrics-recording-only".into(),
             "--no-service-autorun".into(),
-            "--renderer-process-limit=1".into(), "--js-flags=--max-old-space-size=256".into(),
             "--disable-extensions".into(), "--disable-component-extensions-with-background-pages".into(), "--disable-component-update".into(), "--disable-default-apps".into(),
         ];
         if headless {

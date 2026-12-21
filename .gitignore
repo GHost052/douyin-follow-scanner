@@ -51,3 +51,4 @@ _memtest/
 # ---------- 内存测试的临时产物 ----------
 _memtest/
 _uatest/
+_diag/
