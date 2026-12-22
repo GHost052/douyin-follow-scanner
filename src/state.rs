@@ -31,6 +31,7 @@ pub struct AppState {
     pub running: AtomicBool,
     pub unfollow: Mutex<UnfollowProgress>,
     pub unfollow_stop: AtomicBool,
+    pub verify_done: AtomicBool,
     pub notices: Mutex<Vec<Value>>,
     pub notice_seq: AtomicI64,
     pub notice_floor: AtomicI64,
@@ -91,7 +92,7 @@ impl AppState {
             paused: AtomicBool::new(false), stopped: AtomicBool::new(false), running: AtomicBool::new(false),
             logged_in: Mutex::new(None), self_sec_uid: Mutex::new(String::new()),
             locked: Mutex::new(HashSet::new()),
-            unfollow: Mutex::new(UnfollowProgress::idle()), unfollow_stop: AtomicBool::new(false),
+            unfollow: Mutex::new(UnfollowProgress::idle()), unfollow_stop: AtomicBool::new(false), verify_done: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()), notice_seq: AtomicI64::new(0), notice_floor: AtomicI64::new(0),
             token: gen_token(),
         }

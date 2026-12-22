@@ -168,7 +168,8 @@ fn route(state: &Arc<AppState>, req: &Request) -> Reply {
             st.stopped.store(false, Ordering::SeqCst); st.paused.store(false, Ordering::SeqCst); st.update(|p| {
                 *p = ScanProgress::idle(); p.status = "running".into(); p.phase = "准备中".into(); p.started_at = Some(now_sec() * 1000);
             }); st.log("开始扫描", ""); thread::spawn(move || {
-                match douyin::open_session(&st.cfg(), true, |m, l| st.log(m, l), Duration::from_secs(60)) {
+                let seed = scanner::jump_seed(&st);
+                match douyin::open_session(&st.cfg(), true, |m, l| st.log(m, l), Duration::from_secs(60), seed) {
                     Ok(session) => {
                         *st.logged_in.lock().unwrap() = Some(true); *st.self_sec_uid.lock().unwrap() = session.self_sec_uid.clone();
                         scanner::run_scan(Arc::clone(&st), session);
@@ -356,6 +357,7 @@ fn route(state: &Arc<AppState>, req: &Request) -> Reply {
         }
         ("POST", "/api/notices/ack") => { state.ack_notices(body_json(req).get("id").and_then(Value::as_i64).unwrap_or(0)); Reply::Empty }
         ("POST", "/api/unfollow/stop") => { state.unfollow_stop.store(true, Ordering::SeqCst); Reply::Empty }
+        ("POST", "/api/verify/done") => { state.verify_done.store(true, Ordering::SeqCst); Reply::Empty }
         ("POST", "/api/lock") => {
             let body = body_json(req); let sec = body.get("secUid").and_then(Value::as_str).unwrap_or("").to_string();
             if sec.is_empty() {
@@ -399,7 +401,7 @@ fn fmt_eta(secs: i64) -> String {
     if h > 0 { format!("{h}时{m}分") } else if m > 0 { format!("{m}分") } else { format!("{s}秒") }
 }
 fn run_unfollow(state: Arc<AppState>, targets: Vec<(String, String)>) {
-    let cfg = state.cfg(); let mut session = match douyin::open_session(&cfg, true, |m, l| state.log(m, l), Duration::from_secs(60)) {
+    let cfg = state.cfg(); let mut session = match douyin::open_session(&cfg, true, |m, l| state.log(m, l), Duration::from_secs(60), None) {
         Ok(s) => s,
         Err(e) => {
             state.log(&format!("取关失败：{e}"), "err"); state.notify("err", &format!("取关失败：{e}")); state.update_unfollow(|p| p.status = "error".into()); return;

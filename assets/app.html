@@ -81,6 +81,12 @@
           <button id="ufmClose" onclick="closeUfModal()">关闭</button>
         </div>
       </div>
+    </div><div id="verifyModal" style="display:none;position:fixed;inset:0;background:rgba(17,24,39,.45);z-index:210;align-items:center;justify-content:center">
+      <div style="background:#fff;border-radius:14px;padding:22px 24px;width:470px;max-width:92vw;box-shadow:0 14px 44px rgba(0,0,0,.22)"><div style="font-size:15px;font-weight:600;margin-bottom:12px">需要完成抖音验证</div>
+        <div style="font-size:13px;color:var(--sub);line-height:1.85;margin-bottom:16px">检测到抖音要求滑块 / 安全验证。已打开一个浏览器窗口并停在关注页，请在那个窗口里完成验证，然后点下面的「我已完成验证，继续」。<br>没看到窗口的话，检查任务栏里的 Edge / Chrome 窗口。</div><div style="display:flex;gap:8px;justify-content:flex-end"><button id="verifyStop" onclick="verifyStopScan()">停止扫描</button>
+          <button class="primary" id="verifyDone" onclick="verifyContinue()">我已完成验证，继续</button>
+        </div>
+      </div>
     </div><div class="rowline" id="unfollowBar" style="display:none;margin-bottom:14px;align-items:flex-start"><div style="flex:1;min-width:220px">
         <div style="font-size:13.5px;font-weight:600">一键取关<span id="ufStatus" style="font-weight:400;color:var(--sub);margin-left:6px"></span></div>
         <div id="ufHint" style="font-size:12px;color:var(--sub);margin-top:4px;line-height:1.6"></div>
@@ -110,7 +116,7 @@
 </main>
 <script>
 let S = {}, TYPE = 'stale', ROWS = []; const $ = id => document.getElementById(id);
-const STATUS_TEXT = {idle:'空闲',running:'扫描中',paused:'已暂停',waiting:'等待中',done:'已完成',stopped:'已停止',error:'出错了',need_login:'需要登录',starting:'启动中'}; function fmtDur(s){
+const STATUS_TEXT = {idle:'空闲',running:'扫描中',paused:'已暂停',waiting:'等待中',verify:'等待验证',done:'已完成',stopped:'已停止',error:'出错了',need_login:'需要登录',starting:'启动中'}; function fmtDur(s){
   if(s==null) return '—'; s = Math.max(0, Math.floor(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), ss = s%60;
   return h ? h+'时'+m+'分' : m ? m+'分'+ss+'秒' : ss+'秒';
 }
@@ -155,7 +161,7 @@ function render(){
   }
   const bn = $('banner'); if(sc.waitText){ bn.style.display='block'; bn.innerHTML = esc(sc.waitText); }
   else if(st==='need_login'){ bn.style.display='block'; bn.innerHTML = '尚未登录，请点击上方「登录抖音」'; }
-  else bn.style.display='none'; syncUnfollowBar(); const log = $('log'), list = S.log || []; if(list.length){
+  else bn.style.display='none'; syncUnfollowBar(); syncVerifyModal(); const log = $('log'), list = S.log || []; if(list.length){
     const stick = LOG_STICK, prevTop = log.scrollTop;
     log.innerHTML = list.map(l=>`<div class="${l.level||''}"><span class="t">${esc(l.t)}</span>${esc(l.msg)}</div>`).join('');
     log.scrollTop = stick ? log.scrollHeight : prevTop;
@@ -343,6 +349,9 @@ let UF_QUEUE = [], UF_RUN_TOTAL = 0; function ufRemaining(){
   const u = (S && S.unfollow) || {}; if(u.status === 'running' || u.status === 'capturing') return 0; if(!UF_QUEUE.length) return 0;
   return Math.max(0, UF_RUN_TOTAL - Math.min(u.done||0, UF_RUN_TOTAL));
 }
+function syncVerifyModal(){ const m = $('verifyModal'); if(!m) return; const show = !!(S && S.scan && S.scan.status === 'verify'); m.style.display = show ? 'flex' : 'none'; }
+async function verifyContinue(){ const b = $('verifyDone'); if(b){ b.disabled = true; b.textContent = '等待继续…'; } try { await api('/api/verify/done', 'POST'); } catch(e) {} setTimeout(()=>{ if(b){ b.disabled = false; b.textContent = '我已完成验证，继续'; } }, 2500); }
+async function verifyStopScan(){ await api('/api/scan/stop', 'POST'); tick(); }
 function openUfModal(){ const m = $('ufModal'); if(m) m.style.display = 'flex'; syncUfModal(); }
 function closeUfModal(){ const m = $('ufModal'); if(m) m.style.display = 'none'; }
 function syncUfModal(){

@@ -247,6 +247,7 @@ fn parse_ws_url(url: &str) -> Result<(String, u16, String), String> {
         None => Ok((host_port.to_string(), 80, path.to_string())),
     }
 }
+#[derive(Clone)]
 pub struct Page {
     cdp: Arc<Cdp>,
     pub session_id: String,
@@ -264,10 +265,37 @@ impl Page {
         }
         Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
     }
-    pub fn eval_quick(&self, expression: &str) -> String {
-        self.cdp.send_timeout("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true }), Some(&self.session_id), Duration::from_secs(3))
-            .ok().and_then(|v| v.get("result").and_then(|r| r.get("value")).and_then(Value::as_str).map(str::to_string)).unwrap_or_default()
+    /// 用 Fetch 域拦截匹配 url 的请求并暂停，返回被暂停的 requestId 队列，由调用方控制放行节奏
+    pub fn response_body(&self, request_id: &str) -> Result<String, String> {
+        let res = self.cdp.send_timeout("Network.getResponseBody", json!({ "requestId": request_id }), Some(&self.session_id), Duration::from_secs(10))?;
+        Ok(res.get("body").and_then(Value::as_str).unwrap_or("").to_string())
     }
+    /// 在请求阶段拦截匹配的请求（不自动放行），由主线程调用 serve_intercepted 处理
+    pub fn intercept_requests(&self, url_part: &str) -> Arc<Mutex<Vec<(String, String)>>> {
+        let q: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let _ = self.cdp.send("Fetch.enable", json!({ "patterns": [{ "urlPattern": format!("*{url_part}*"), "requestStage": "Request" }] }), Some(&self.session_id));
+        let qq = Arc::clone(&q);
+        self.cdp.on("Fetch.requestPaused", &self.session_id, move |ev| {
+            let id = ev.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
+            let url = ev.get("request").and_then(|r| r.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
+            if !id.is_empty() { qq.lock().unwrap().push((id, url)); }
+        });
+        q
+    }
+    /// 用本地构造的响应体直接回给页面（请求不会发往抖音）
+    pub fn fulfill_request(&self, request_id: &str, body: &str) -> bool {
+        let b64 = b64(body.as_bytes());
+        self.cdp.send_timeout("Fetch.fulfillRequest", json!({
+            "requestId": request_id, "responseCode": 200,
+            "responseHeaders": [{ "name": "Content-Type", "value": "application/json; charset=utf-8" }],
+            "body": b64
+        }), Some(&self.session_id), Duration::from_secs(15)).is_ok()
+    }
+    /// 放行被暂停的请求
+    pub fn continue_request(&self, request_id: &str) -> bool {
+        self.cdp.send_timeout("Fetch.continueRequest", json!({ "requestId": request_id }), Some(&self.session_id), Duration::from_secs(10)).is_ok()
+    }
+    pub fn stop_intercept(&self) { let _ = self.cdp.send_timeout("Fetch.disable", json!({}), Some(&self.session_id), Duration::from_secs(5)); }
     pub fn goto(&self, url: &str) {
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new())); let d = Arc::clone(&done); self.cdp.on("Page.loadEventFired", &self.session_id, move |_| {
             let (m, c) = &*d; *m.lock().unwrap() = true; c.notify_all();
@@ -276,6 +304,24 @@ impl Page {
         let (m, c) = &*done; let guard = m.lock().unwrap();
         if !*guard { let _ = c.wait_timeout(guard, Duration::from_secs(30)); }
     }
+}
+pub fn url_offset(url: &str) -> Option<i64> {
+    for pair in url.split('?').nth(1)?.split('&') {
+        if let Some(v) = pair.strip_prefix("offset=") { return v.parse().ok(); }
+    }
+    None
+}
+pub fn b64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if c.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
 }
 pub struct Browser {
     proc: Option<Child>,
@@ -372,6 +418,40 @@ impl Browser {
             f(method, url, req.get("postData").and_then(Value::as_str).unwrap_or("").to_string());
         });
     }
+    /// 监听某个 URL 片段的响应：加载完成后把 (requestId, HTTP 状态) 放入 sink，
+    /// 由调用方在主线程调用 response_body() 取响应体（事件回调里不能阻塞发命令）。
+    pub fn watch_responses(&self, page: &Page, url_part: &str, sink: Arc<Mutex<Vec<(String, i64)>>>) {
+        let pending: Arc<Mutex<HashMap<String, (String, i64)>>> = Arc::new(Mutex::new(HashMap::new()));
+        let p1 = Arc::clone(&pending);
+        self.cdp.on("Network.requestWillBeSent", &page.session_id, move |p| {
+            let url = p.get("request").and_then(|r| r.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(id) = p.get("requestId").and_then(Value::as_str) { p1.lock().unwrap().insert(id.to_string(), (url, 0)); }
+        });
+        let p2 = Arc::clone(&pending);
+        self.cdp.on("Network.responseReceived", &page.session_id, move |p| {
+            if let Some(id) = p.get("requestId").and_then(Value::as_str) {
+                let status = p.get("response").and_then(|r| r.get("status")).and_then(Value::as_i64).unwrap_or(0);
+                if let Some(e) = p2.lock().unwrap().get_mut(id) { e.1 = status; }
+            }
+        });
+        let (p3, part, s) = (Arc::clone(&pending), url_part.to_string(), Arc::clone(&sink));
+        self.cdp.on("Network.loadingFinished", &page.session_id, move |p| {
+            if let Some(id) = p.get("requestId").and_then(Value::as_str) {
+                if let Some((url, status)) = p3.lock().unwrap().remove(id) {
+                    if url.contains(&part) { s.lock().unwrap().push((id.to_string(), status)); }
+                }
+            }
+        });
+        let (p4, part2, s2) = (Arc::clone(&pending), url_part.to_string(), Arc::clone(&sink));
+        self.cdp.on("Network.loadingFailed", &page.session_id, move |p| {
+            if let Some(id) = p.get("requestId").and_then(Value::as_str) {
+                if let Some((url, _)) = p4.lock().unwrap().remove(id) {
+                    if url.contains(&part2) { s2.lock().unwrap().push((id.to_string(), -1)); }
+                }
+            }
+        });
+    }
+    pub fn is_alive(&self) -> bool { port_alive(self.port) }
     pub fn watch_requests(&self, page: &Page, f: impl Fn(String) + Send + Sync + 'static) {
         self.cdp.on("Network.requestWillBeSent", &page.session_id, move |p| {
             if let Some(u) = p.get("request").and_then(|r| r.get("url")).and_then(Value::as_str) { f(u.to_string()); }

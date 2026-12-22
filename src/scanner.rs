@@ -2,11 +2,11 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use serde_json::{json, Value};
-use crate::douyin::{FollowAccount, Session};
+use crate::douyin::{FollowAccount, JumpSeed, Session};
 use crate::state::{day_str, now_sec, AppState};
 use crate::report;
 fn rnd(min: u32, max: u32) -> u32 {
@@ -52,9 +52,10 @@ struct Cached {
     done: bool,
     skip_fetch: bool,
     full_read: bool,
+    age: i64,
 }
 fn load_cache(state: &Arc<AppState>) -> Cached {
-    let mut out = Cached { accounts: Vec::new(), offset: 0, total: 0, done: false, skip_fetch: false, full_read: false }; let out_dir = state.cfg().out_dir;
+    let mut out = Cached { accounts: Vec::new(), offset: 0, total: 0, done: false, skip_fetch: false, full_read: false, age: 0 }; let out_dir = state.cfg().out_dir;
     let (Ok(list_text), Ok(meta_text)) = (
         std::fs::read_to_string(list_file(&out_dir)),
         std::fs::read_to_string(meta_file(&out_dir)),
@@ -72,16 +73,22 @@ fn load_cache(state: &Arc<AppState>) -> Cached {
         aweme_count: x.get("aweme_count").and_then(Value::as_i64).unwrap_or(0),
         avatar: x.get("avatar").and_then(Value::as_str).unwrap_or("").to_string(),
     }).filter(|a| !a.sec.is_empty()).collect(); let age = now_sec() - meta.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
-    let done = meta.get("done").and_then(Value::as_bool).unwrap_or(false); out.total = meta.get("total").and_then(Value::as_i64).unwrap_or(0); out.done = done;
+    let done = meta.get("done").and_then(Value::as_bool).unwrap_or(false); out.total = meta.get("total").and_then(Value::as_i64).unwrap_or(0); out.done = done; out.age = age;
     if done && age < 86400 {
         out.skip_fetch = true;
     } else if !done && age < 12 * 3600 {
         out.offset = meta.get("offset").and_then(Value::as_i64).unwrap_or(0);
-        if out.offset > 0 { state.log(&format!("从上次中断处继续读取关注列表：已有 {} 个，offset={}", out.accounts.len(), out.offset), ""); }
     } else {
-        out.accounts.clear(); out.offset = 0; out.full_read = true; state.log(&format!("距上次读取关注列表已 {} 小时，重新完整读取", age.max(0) / 3600), "");
+        out.accounts.clear(); out.offset = 0; out.full_read = true;
     }
     out
+}
+/// 打开关注页前给会话的断点种子：已有缓存时页面直接跳到已缓存的进度（前面的分页用本地数据应答，不消耗抖音额度）
+pub fn jump_seed(state: &Arc<AppState>) -> Option<JumpSeed> {
+    let c = load_cache(state);
+    if c.skip_fetch { return None; }
+    let total = c.total.max(c.accounts.len() as i64);
+    Some(JumpSeed { accounts: c.accounts, total })
 }
 fn save_cache(state: &Arc<AppState>, accounts: &[FollowAccount], offset: i64, total: i64, done: bool) {
     let list: Vec<Value> = accounts.iter()
@@ -96,68 +103,184 @@ struct ListFetch {
     complete: bool,
     full_read: bool,
 }
-fn fetch_following_list(state: &Arc<AppState>, session: &Session) -> Result<ListFetch, String> {
-    let mut cache = load_cache(state); let full_read = cache.full_read; let mut accounts = std::mem::take(&mut cache.accounts);
+fn is_local_jump(body: &str) -> bool { body.contains("\"__local_jump\":1") }
+fn parse_follow_page(body: &str) -> Result<(Vec<FollowAccount>, bool, i64, i64), String> {
+    let v: Value = serde_json::from_str(body).map_err(|_| format!("响应不是 JSON：{}", body.chars().take(80).collect::<String>()))?;
+    let sc = v.get("status_code").and_then(Value::as_i64).unwrap_or(0);
+    if sc != 0 { return Err(format!("接口码 {sc}")); }
+    let arr = v.get("followings").and_then(Value::as_array).ok_or_else(|| "接口未返回 followings（可能被限流）".to_string())?;
+    let list: Vec<FollowAccount> = arr.iter().cloned().map(|x| {
+        let uid = x.get("uid").and_then(Value::as_str).map(str::to_string)
+            .or_else(|| x.get("uid").and_then(Value::as_i64).map(|n| n.to_string())).unwrap_or_default();
+        FollowAccount {
+            sec: x.get("sec_uid").and_then(Value::as_str).unwrap_or("").to_string(),
+            uid,
+            nick: x.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+            aweme_count: x.get("aweme_count").and_then(Value::as_i64).unwrap_or(0),
+            avatar: x.get("avatar_thumb").and_then(|a| a.get("url_list")).and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).unwrap_or("").to_string(),
+        }
+    }).filter(|a| !a.sec.is_empty()).collect();
+    Ok((list, v.get("has_more").and_then(Value::as_bool).unwrap_or(false), v.get("total").and_then(Value::as_i64).unwrap_or(0), v.get("offset").and_then(Value::as_i64).unwrap_or(0)))
+}
+/// 从 sink 里找一页「真实的」正常响应（跳过本地伪造的跳转分页），找到就返回 true；异常响应会被丢掉
+fn peek_valid_real(session: &Session, sink: &Arc<Mutex<Vec<(String, i64)>>>) -> bool {
+    loop {
+        let rid = { let g = sink.lock().unwrap(); g.iter().find(|(_, st)| *st == 200).map(|(r, _)| r.clone()) };
+        let Some(rid) = rid else { return false };
+        let body = session.page.response_body(&rid).unwrap_or_default();
+        { let mut g = sink.lock().unwrap(); g.retain(|(r, _)| r != &rid); }
+        if is_local_jump(&body) { continue; }
+        if parse_follow_page(&body).is_ok() { return true; }
+    }
+}
+/// 检测到滑块/安全验证：切到可见浏览器窗口让用户手动完成，完成后继续用该会话拉列表。
+fn enter_verify_mode(state: &Arc<AppState>, session: &mut Session, sink: &mut Arc<Mutex<Vec<(String, i64)>>>, accounts: &[FollowAccount], total: i64) -> bool {
+    state.log("检测到抖音滑块/安全验证，正在打开可见浏览器窗口，请在弹出的窗口中完成验证…", "warn");
+    state.notify("warn", "需要手动完成抖音验证：请在弹出的浏览器窗口中完成滑块验证，完成后点「我已完成验证，继续」");
+    state.update(|p| { p.status = "verify".into(); p.wait_text = "需要手动完成抖音验证：请在弹出的浏览器窗口中完成滑块/安全验证，完成后点「我已完成验证，继续」".into(); });
+    state.verify_done.store(false, Ordering::SeqCst);
+    session.browser.close();
+    let seed = Some(JumpSeed { accounts: accounts.to_vec(), total });
+    match crate::douyin::open_session(&state.cfg(), false, |m, l| state.log(m, l), Duration::from_secs(180), seed) {
+        Ok(ns) => { *session = ns; *sink = Arc::clone(&session.follow_sink); }
+        Err(e) => { state.log(&format!("打开验证窗口失败：{e}"), "err"); return false; }
+    }
+    let deadline = Instant::now() + Duration::from_secs(600);
+    loop {
+        if state.is_stopped() { return false; }
+        if peek_valid_real(session, sink) {
+            state.update(|p| { p.status = "running".into(); p.wait_text.clear(); });
+            state.log("验证已通过，继续拉取关注列表", "ok");
+            return true;
+        }
+        if state.verify_done.swap(false, Ordering::SeqCst) {
+            session.scroll_follow_sidebar();
+            state.log("已收到确认，等待验证结果…（若仍在验证，请再完成验证后点一次）", "");
+        }
+        if !session.browser.is_alive() {
+            state.log("验证窗口已关闭，改用无头浏览器继续…", "warn");
+            let seed = Some(JumpSeed { accounts: accounts.to_vec(), total });
+            match crate::douyin::open_session(&state.cfg(), true, |m, l| state.log(m, l), Duration::from_secs(30), seed) {
+                Ok(ns) => { *session = ns; *sink = Arc::clone(&session.follow_sink); state.update(|p| { p.status = "running".into(); p.wait_text.clear(); }); return true; }
+                Err(e) => { state.log(&format!("重新打开浏览器失败：{e}"), "err"); return false; }
+            }
+        }
+        if Instant::now() > deadline { state.log("等待验证超时（10 分钟），扫描停止", "err"); return false; }
+        thread::sleep(Duration::from_millis(300));
+    }
+}
+/// 关掉当前浏览器并重新打开关注页（用当前已有账号做断点种子，直接跳回进度）
+fn reopen_session(state: &Arc<AppState>, session: &mut Session, sink: &mut Arc<Mutex<Vec<(String, i64)>>>, accounts: &[FollowAccount], total: i64, why: &str) -> bool {
+    state.log(why, "warn");
+    session.browser.close();
+    let seed = Some(JumpSeed { accounts: accounts.to_vec(), total });
+    match crate::douyin::open_session(&state.cfg(), true, |m, l| state.log(m, l), Duration::from_secs(30), seed) {
+        Ok(ns) => { *session = ns; *sink = Arc::clone(&session.follow_sink); true }
+        Err(e) => { state.log(&format!("重新打开浏览器失败：{e}"), "err"); false }
+    }
+}
+fn fetch_following_list(state: &Arc<AppState>, session: &mut Session) -> Result<ListFetch, String> {
+    let mut cache = load_cache(state); let mut accounts = std::mem::take(&mut cache.accounts);
     if cache.skip_fetch {
         state.log(&format!("使用缓存的关注列表：{} 个", accounts.len()), "");
         return Ok(ListFetch { accounts, complete: true, full_read: false });
     }
-    let mut offset = cache.offset; let mut total = cache.total; let mut done = false; let mut page_no = offset / 20;
+    if cache.full_read { state.log(&format!("距上次读取关注列表已 {} 小时，重新完整读取", cache.age.max(0) / 3600), ""); }
+    else if cache.offset > 0 && !accounts.is_empty() { state.log(&format!("从上次中断处继续读取关注列表：已有 {} 个，offset={}", accounts.len(), cache.offset), ""); }
+    let mut total = cache.total; let mut done = false; let mut page_no = 0i64;
     let mut seen: HashSet<String> = accounts.iter().map(|a| a.sec.clone()).collect();
     let max_retry = state.cfg().retry_max.max(1);
-    let (mut dmin, mut dmax) = (4000u32, 8000u32); let mut stopped_by_user = false; let mut gave_up = false;
+    let mut sink = Arc::clone(&session.follow_sink);
+    let (mut stopped_by_user, mut gave_up) = (false, false);
+    let (mut bad_rounds, mut retry_attempt) = (0u32, 0u32);
+    if accounts.is_empty() { state.log("开始拉取关注列表（关注页自己发带签名的请求，程序按固定节奏一页页放行）…", ""); }
+    else { state.log(&format!("从上次中断处继续拉取关注列表（已有 {} 个，页面先在本地补回进度，再接着往后拉）…", accounts.len()), ""); }
+    let mut idle_since = Instant::now();
+    let mut jump_since = Instant::now();
     loop {
-        if !wait_pause(state) { stopped_by_user = true; break; }
-        page_no += 1; let mut r = session.list_page(offset); let mut attempt = 0;
-        while attempt < max_retry && (r.blocked || r.error.is_some() || r.sc != 0) {
-            attempt += 1; let wait_s: u64 = state.cfg().retry_wait_sec;
-            let why = if r.blocked { format!("接口限流{}", if r.block_detail.is_empty() { String::new() } else { format!("（{}）", r.block_detail) }) }
-                else if let Some(e) = &r.error { format!("请求出错：{e}") } else { format!("接口码 {}", r.sc) };
-            state.log(&format!("关注列表第 {page_no} 页失败：{why}；第 {attempt}/{max_retry} 次重试，等待 {} 分钟", wait_s / 60), "warn");
-            state.update(|p| p.status = "waiting".into());
-            let ok = wait_secs(state, wait_s, Some(&|s| {
-                format!("关注列表被限流，第 {attempt}/{max_retry} 次重试｜{} 后自动重试", fmt_duration(s))
-            })); state.update(|p| { p.wait_text.clear(); p.status = "running".into(); });
+        if state.paused.load(Ordering::SeqCst) {
+            session.hold_gate(true);
+            let ok = wait_pause(state);
+            session.hold_gate(false);
             if !ok { stopped_by_user = true; break; }
-            r = session.list_page(offset);
+        } else if state.is_stopped() { stopped_by_user = true; break; }
+        let items = session.drain_follow_pages(&sink, session.gate_reached());
+        let mut progressed = false;
+        for (status, body) in items {
+            if is_local_jump(&body) { continue; }
+            if status != 200 { state.log(&format!("关注列表请求返回 HTTP {status}"), "warn"); bad_rounds += 1; continue; }
+            match parse_follow_page(&body) {
+                Ok((list, has_more, t, next_off)) => {
+                    if t > 0 { total = t; }
+                    let n_items = list.len() as i64;
+                    for a in list { if seen.insert(a.sec.clone()) { accounts.push(a); } }
+                    if next_off > 0 && n_items > 0 { session.gate_put_body(next_off - n_items, &body); }
+                    page_no += 1; progressed = true; bad_rounds = 0; retry_attempt = 0; idle_since = Instant::now();
+                    state.update(|p| p.current_account = format!("获取关注列表中… {}/{}", accounts.len(), total));
+                    if page_no % 5 == 0 { save_cache(state, &accounts, accounts.len() as i64, total, false); }
+                    if page_no % 10 == 0 { state.log(&format!("已获取 {}/{}", accounts.len(), total), ""); }
+                    if !has_more || (total > 0 && accounts.len() as i64 >= total) { done = true; }
+                }
+                Err(e) => { state.log(&format!("关注列表响应异常：{e}"), "warn"); bad_rounds += 1; }
+            }
+            if done { break; }
         }
-        if stopped_by_user { break; }
-        if r.blocked || r.error.is_some() || r.sc != 0 {
-            gave_up = true; break;
+        if done { break; }
+        if bad_rounds > 0 {
+            if session.verify_visible() {
+                if !enter_verify_mode(state, session, &mut sink, &accounts, total) { stopped_by_user = true; break; }
+                bad_rounds = 0; idle_since = Instant::now(); jump_since = Instant::now(); continue;
+            }
+            retry_attempt += 1;
+            if retry_attempt > max_retry { gave_up = true; break; }
+            let wait_s = state.cfg().retry_wait_sec;
+            state.log(&format!("关注列表请求失败，第 {retry_attempt}/{max_retry} 次重试，等待 {} 分钟", wait_s / 60), "warn");
+            state.update(|p| p.status = "waiting".into());
+            session.hold_gate(true);
+            let ok = wait_secs(state, wait_s, Some(&|s| format!("关注列表被限流，第 {retry_attempt}/{max_retry} 次重试｜{} 后自动重试", fmt_duration(s))));
+            state.update(|p| { p.wait_text.clear(); p.status = "running".into(); });
+            if !ok { stopped_by_user = true; break; }
+            if !reopen_session(state, session, &mut sink, &accounts, total, "重新打开关注页，先在本地补回进度再继续…") { gave_up = true; break; }
+            bad_rounds = 0; idle_since = Instant::now(); jump_since = Instant::now();
+            continue;
         }
-        if attempt > 0 { dmin = (dmin * 2).min(20000); dmax = (dmax * 2).min(35000); }
-        if r.total > 0 { total = r.total; }
-        let n = r.list.len();
-        for a in r.list {
-            if seen.insert(a.sec.clone()) { accounts.push(a); }
+        if !progressed {
+            if !session.gate_reached() {
+                // 页面正在本地补回进度（不消耗抖音额度），5 分钟还没补完才重开
+                idle_since = Instant::now();
+                if jump_since.elapsed() > Duration::from_secs(300) {
+                    if !reopen_session(state, session, &mut sink, &accounts, total, "补回进度超时，重新打开关注页…") { gave_up = true; break; }
+                    jump_since = Instant::now(); idle_since = Instant::now(); continue;
+                }
+                thread::sleep(Duration::from_millis(120));
+                continue;
+            }
+            if idle_since.elapsed() > Duration::from_secs(45) {
+                if session.verify_visible() {
+                    if !enter_verify_mode(state, session, &mut sink, &accounts, total) { stopped_by_user = true; break; }
+                    idle_since = Instant::now(); jump_since = Instant::now(); continue;
+                }
+                if !reopen_session(state, session, &mut sink, &accounts, total, "45 秒没有收到新的关注列表响应，重新打开关注页…") { gave_up = true; break; }
+                idle_since = Instant::now(); jump_since = Instant::now(); continue;
+            }
+            thread::sleep(Duration::from_millis(120));
         }
-        state.update(|p| p.current_account = format!("获取关注列表中… {}/{}", accounts.len(), total));
-        if !r.has_more {
-            done = true; break;
-        }
-        offset += n.max(20) as i64;
-        if total > 0 && accounts.len() as i64 >= total {
-            done = true; break;
-        }
-        if page_no > 1500 { break; }
-        if page_no % 5 == 0 { save_cache(state, &accounts, offset, total, false); }
-        if page_no % 10 == 0 { state.log(&format!("已获取 {}/{}", accounts.len(), total), ""); }
-        thread::sleep(Duration::from_millis(rnd(dmin, dmax) as u64));
     }
-    save_cache(state, &accounts, offset, total, done);
-    if gave_up {
-        return Err(format!("关注列表被限流，已保存 {} 个（未完成）。建议 1~2 小时后再点「开始扫描」，12 小时内会从第 {} 个继续", accounts.len(), accounts.len()));
-    }
-    if done { state.log(&format!("关注列表获取完成：累计 {} 个", accounts.len()), ""); } else if stopped_by_user { state.log(&format!("已停止拉取关注列表：已保存 {} 个（未完成），下次会从中断处继续", accounts.len()), "warn"); } else { state.log(&format!("关注列表读取中断：已保存 {} 个（未完成）", accounts.len()), "warn"); }
+    save_cache(state, &accounts, accounts.len() as i64, total, done);
+    if gave_up { return Err(format!("关注列表拉取中断，已保存 {} 个（未完成）。建议稍后再点「开始扫描」，12 小时内会继续", accounts.len())); }
     if done {
+        state.log(&format!("关注列表获取完成：累计 {} 个", accounts.len()), "");
         if total > 0 && accounts.len() as i64 != total {
             state.log(&format!("接口报告关注数 {}，实际取到 {} 个（超过 1 万时接口只返回前 1 万），本次以实际取到的列表为准", total, accounts.len()), "warn");
-        } else {
-            state.log(&format!("关注列表已读到底（{} 个）", accounts.len()), "ok");
-        }
+        } else { state.log(&format!("关注列表已读到底（{} 个）", accounts.len()), "ok"); }
+    } else if stopped_by_user {
+        state.log(&format!("已停止拉取关注列表：已保存 {} 个（未完成），下次会继续", accounts.len()), "warn");
+    } else {
+        state.log(&format!("关注列表读取中断：已保存 {} 个（未完成）", accounts.len()), "warn");
     }
-    Ok(ListFetch { accounts, complete: done, full_read })
+    Ok(ListFetch { accounts, complete: done, full_read: true })
 }
+
 fn bulk_unfollowed(db: &crate::db::Db, secs: &[String], ts: Option<i64>) {
     if secs.is_empty() { return; }
     let _ = db.exec("BEGIN"); let (sql, head) = match ts {
@@ -170,10 +293,10 @@ fn bulk_unfollowed(db: &crate::db::Db, secs: &[String], ts: Option<i64>) {
     }
     let _ = db.exec("COMMIT");
 }
-pub fn run_scan(state: Arc<AppState>, session: Session) {
+pub fn run_scan(state: Arc<AppState>, mut session: Session) {
     state.update(|p| {
         p.status = "running".into(); p.phase = "获取关注列表".into(); p.started_at = Some(now_sec() * 1000);
-    }); let fetched = match fetch_following_list(&state, &session) {
+    }); let fetched = match fetch_following_list(&state, &mut session) {
         Ok(a) => a,
         Err(e) => {
             state.log(&format!("获取关注列表失败：{e}"), "err"); state.notify("err", &format!("获取关注列表失败：{e}")); state.update(|p| p.status = "error".into()); return;
