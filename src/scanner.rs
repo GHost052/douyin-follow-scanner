@@ -255,7 +255,7 @@ fn fetch_following_list(state: &Arc<AppState>, session: &mut Session) -> Result<
                 thread::sleep(Duration::from_millis(120));
                 continue;
             }
-            if idle_since.elapsed() > Duration::from_secs(45) {
+            if idle_since.elapsed() > Duration::from_secs(if page_no == 0 { 90 } else { 45 }) {
                 if session.verify_visible() {
                     if !enter_verify_mode(state, session, &mut sink, &accounts, total) { stopped_by_user = true; break; }
                     idle_since = Instant::now(); jump_since = Instant::now(); continue;

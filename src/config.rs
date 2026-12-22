@@ -55,7 +55,7 @@ impl Default for Config {
             long_rest: true,
             rest_min: 800, rest_max: 950,
             rest_minutes_min: 50, rest_minutes_max: 75,
-            delay_min: 150, delay_max: 400,
+            delay_min: 900, delay_max: 1500,
         }
     }
 }
@@ -104,9 +104,9 @@ impl Config {
     }
     pub fn apply_speed(&mut self, speed: Speed) {
         self.speed = speed; let (bm, bx, pm, px, lr, rmin, rmax, mmin, mmax, dmin, dmax) = match speed {
-            Speed::Conservative => (25, 50, 3, 8, true, 500, 650, 60, 90, 300, 800),
-            Speed::Standard => (50, 100, 1, 3, true, 1500, 2000, 20, 30, 120, 300),
-            Speed::Fast => (100, 200, 0, 1, false, 800, 950, 10, 20, 50, 150),
+            Speed::Conservative => (20, 40, 8, 15, true, 300, 500, 25, 40, 1500, 2800),
+            Speed::Standard => (40, 70, 5, 10, true, 600, 900, 15, 25, 900, 1500),
+            Speed::Fast => (80, 150, 2, 5, true, 1200, 1800, 10, 20, 300, 600),
         }; self.batch_min = bm; self.batch_max = bx; self.batch_pause_min = pm; self.batch_pause_max = px; self.long_rest = lr; self.rest_min = rmin;
         self.rest_max = rmax; self.rest_minutes_min = mmin; self.rest_minutes_max = mmax; self.delay_min = dmin; self.delay_max = dmax;
     }

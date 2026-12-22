@@ -181,7 +181,7 @@ pub fn open_session<F: Fn(&str, &str)>(cfg: &Config, headless: bool, log: F, wai
     }
     let follow_sink: Arc<Mutex<Vec<(String, i64)>>> = Arc::new(Mutex::new(Vec::new()));
     browser.watch_responses(&page, FOLLOWING_API, Arc::clone(&follow_sink));
-    let gate = jump.map(|s| FollowGate::start(&page, s.accounts, s.total, (4500, 6500)));
+    let gate = jump.map(|s| FollowGate::start(&page, s.accounts, s.total, (6500, 9500)));
     let logged_in = |b: &Browser| -> bool {
         b.cookies().iter().any(|c| {
             c.get("name").and_then(Value::as_str) == Some("sessionid")
