@@ -286,18 +286,29 @@ douyin-follow-cleaner/
 ├── assets/
 │   └── app.html         整个界面（编译进二进制）
 ├── src/
-│   ├── main.rs          入口：建窗口、加载界面
-│   ├── server.rs        本地 HTTP 服务（界面资源 + /api/*）
-│   ├── state.rs         全局状态、进度、日志、通知
-│   ├── config.rs        配置与速度档位
-│   ├── db.rs            SQLite 数据层（调用系统 winsqlite3.dll）
-│   ├── scanner.rs       扫描引擎（增量 / 续传 / 限速 / 暂停停止）
-│   ├── douyin.rs        抖音接口封装（登录、列表、主页、取关）
-│   ├── cdp.rs           极简 CDP 客户端（零依赖，直接驱动系统 Edge）
-│   └── report.rs        CSV / HTML 报告生成
+│   ├── main.rs          入口：组装各层、建窗口、退出清理
+│   ├── base/            L0 基础层（零业务依赖）
+│   │   ├── util.rs      时间/本地时区、CSPRNG 随机数、URL 编解码、锁、原子写文件
+│   │   └── config.rs    配置、速度档位、相对路径解析（基于 exe 目录）、数值范围校验
+│   ├── infra/           L1 基础设施层（外部系统封装）
+│   │   ├── db.rs        SQLite（动态加载系统 winsqlite3.dll）
+│   │   └── cdp.rs       极简 CDP 客户端与浏览器进程管理
+│   ├── domain/          L2 业务领域层（抖音站点能力，不感知应用状态与 HTTP）
+│   │   └── douyin/
+│   │       ├── mod.rs       会话、登录、作品时间查询
+│   │       ├── follow.rs    关注列表请求闸门、断点占位跳转、滚动脚本
+│   │       └── unfollow.rs  取关模板录制/保存/校验/重放
+│   └── app/             L3 应用层（状态、编排、对外接口）
+│       ├── state.rs     共享状态、进度、增量日志、锁定列表、取关队列持久化
+│       ├── scanner.rs   扫描流程（增量 / 续传 / 限速 / 暂停停止）
+│       ├── unfollow.rs  取关任务执行与 ETA
+│       ├── report.rs    CSV（防公式注入）/ HTML 报告
+│       └── server.rs    本地 HTTP 路由、来源校验、静态页面托管
 ├── docs/                截图与文档
 └── config.example.json
 ```
+
+**依赖方向**：`main → app → domain → infra → base`，单向无环；各层之间只通过公开函数/类型交互，`report` 不再依赖 `AppState`，`domain` 不再依赖 `state`/`server`。
 
 ---
 
@@ -309,11 +320,21 @@ douyin-follow-cleaner/
 | 后端运行时 | 用 **Rust** 编译成原生机器码 | 不捆绑 Node / Python 运行时（-80MB） |
 | 数据库 | 调用系统自带的 `winsqlite3.dll` | 不捆绑 SQLite 源码 |
 | 浏览器自动化 | 自己实现**原生 CDP 客户端** | 不需要 Playwright / Puppeteer |
-| 界面与后端通信 | 本地 HTTP（127.0.0.1，随机端口 + 令牌鉴权） | 不需要额外 IPC 抽象层 |
+| 界面与后端通信 | 本地 HTTP（127.0.0.1，随机端口 + 令牌鉴权 + Host/Origin 校验） | 不需要额外 IPC 抽象层 |
 
 > 通信走本地 HTTP 而不是 WebView2 原生 IPC，是为了让界面 HTML 能被浏览器直接打开调试，
-> 接口也能用 `curl` 直接测。只绑 `127.0.0.1`，端口被占用会自动往后找，
-> 所有 `/api/*` 请求需要启动时生成的随机令牌（注入页面，跨站页面读不到）。
+> 接口也能用 `curl` 直接测。只绑 `127.0.0.1`，端口被占用会自动往后找。
+
+### 安全与稳定性约束（已内置）
+
+- **本地接口来源校验**：`Host` 必须是 `127.0.0.1:<端口>` 或 `localhost:<端口>`，非 GET 请求若带 `Origin` 必须是本页面自身，防 DNS Rebinding / 跨站调用；`/api/*` 另需启动时生成的随机令牌（系统 CSPRNG）。响应带 `CSP`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+- **导出 CSV 防公式注入**：以 `= + - @` 等开头的单元格前加 `'`，再按 CSV 规则加引号。
+- **取关目标校验**：缺 `secUid`（或模板按 `user_id` 时缺 `uid`）的目标直接拒绝，避免把录制时的示例账号原样发出去。
+- **任务互斥**：登录 / 扫描 / 取关 / 录制同一时间只允许一个；点「停止」只等线程真正退出再复位状态，不会出现两个扫描抢同一个浏览器。
+- **浏览器清理**：按精确端口（netstat 字段解析，先确认是 DevTools 端口）和精确 `--user-data-dir=` 匹配，只杀本应用启动的浏览器进程。
+- **持久化**：锁定列表、取关剩余队列、设置都用「临时文件 + 改名」原子写入，关闭页面或重启程序后仍可「继续取关剩余 N 个」。
+- **配置与路径**：`--out=` 和 `config.json` 里的相对路径都基于 exe 所在目录解析；端口、阈值、重试次数等越界值会被钳制到安全范围。
+- **时间**：日志与「最后更新日期」统一使用本地时区。
 
 ---
 

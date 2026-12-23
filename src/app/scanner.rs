@@ -6,18 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use serde_json::{json, Value};
-use crate::douyin::{FollowAccount, JumpSeed, Session};
-use crate::state::{day_str, now_sec, AppState};
-use crate::report;
-fn rnd(min: u32, max: u32) -> u32 {
-    if max <= min { return min; }
-    use std::cell::Cell; thread_local! { static SEED: Cell<u64> = Cell::new(0); }
-    SEED.with(|s| {
-        let mut x = s.get();
-        if x == 0 { x = (now_sec() as u64) ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15; }
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17; s.set(x); min + (x % (max - min + 1) as u64) as u32
-    })
-}
+use crate::base::util::{day_str, lock, now_sec, rnd_u32};
+use crate::domain::douyin::{self, FollowAccount, JumpSeed, Session};
+use crate::app::report;
+use crate::app::state::AppState;
+
 fn wait_pause(state: &Arc<AppState>) -> bool {
     if !state.paused.load(Ordering::SeqCst) { return !state.is_stopped(); }
     state.update(|p| {
@@ -29,13 +22,26 @@ fn wait_pause(state: &Arc<AppState>) -> bool {
     }
     !state.is_stopped()
 }
+/// 等待指定秒数（带倒计时文案）。等待期间同样响应「停止」与「暂停」：
+/// 暂停时不扣倒计时，恢复后继续剩余秒数。
 fn wait_secs(state: &Arc<AppState>, total: u64, text: Option<&dyn Fn(u64) -> String>) -> bool {
-    for s in (1..=total).rev() {
+    let mut left = total;
+    while left > 0 {
         if state.is_stopped() { return false; }
-        if let Some(f) = text {
-            let t = f(s); state.update(|p| p.wait_text = t);
+        if state.paused.load(Ordering::SeqCst) {
+            if !wait_pause(state) { return false; }
+            continue;
         }
-        thread::sleep(Duration::from_secs(1));
+        if let Some(f) = text {
+            let t = f(left); state.update(|p| p.wait_text = t);
+        }
+        for _ in 0..4 {
+            if state.is_stopped() { return false; }
+            if state.paused.load(Ordering::SeqCst) { break; }
+            thread::sleep(Duration::from_millis(250));
+        }
+        if state.paused.load(Ordering::SeqCst) { continue; }
+        left -= 1;
     }
     !state.is_stopped()
 }
@@ -125,10 +131,10 @@ fn parse_follow_page(body: &str) -> Result<(Vec<FollowAccount>, bool, i64, i64),
 /// 从 sink 里找一页「真实的」正常响应（跳过本地伪造的跳转分页），找到就返回 true；异常响应会被丢掉
 fn peek_valid_real(session: &Session, sink: &Arc<Mutex<Vec<(String, i64)>>>) -> bool {
     loop {
-        let rid = { let g = sink.lock().unwrap(); g.iter().find(|(_, st)| *st == 200).map(|(r, _)| r.clone()) };
+        let rid = { let g = lock(sink); g.iter().find(|(_, st)| *st == 200).map(|(r, _)| r.clone()) };
         let Some(rid) = rid else { return false };
         let body = session.page.response_body(&rid).unwrap_or_default();
-        { let mut g = sink.lock().unwrap(); g.retain(|(r, _)| r != &rid); }
+        { let mut g = lock(sink); g.retain(|(r, _)| r != &rid); }
         if is_local_jump(&body) { continue; }
         if parse_follow_page(&body).is_ok() { return true; }
     }
@@ -141,7 +147,7 @@ fn enter_verify_mode(state: &Arc<AppState>, session: &mut Session, sink: &mut Ar
     state.verify_done.store(false, Ordering::SeqCst);
     session.browser.close();
     let seed = Some(JumpSeed { accounts: accounts.to_vec(), total });
-    match crate::douyin::open_session(&state.cfg(), false, |m, l| state.log(m, l), Duration::from_secs(180), seed) {
+    match douyin::open_session(&state.cfg(), false, |m, l| state.log(m, l), Duration::from_secs(180), seed) {
         Ok(ns) => { *session = ns; *sink = Arc::clone(&session.follow_sink); }
         Err(e) => { state.log(&format!("打开验证窗口失败：{e}"), "err"); return false; }
     }
@@ -160,7 +166,7 @@ fn enter_verify_mode(state: &Arc<AppState>, session: &mut Session, sink: &mut Ar
         if !session.browser.is_alive() {
             state.log("验证窗口已关闭，改用无头浏览器继续…", "warn");
             let seed = Some(JumpSeed { accounts: accounts.to_vec(), total });
-            match crate::douyin::open_session(&state.cfg(), true, |m, l| state.log(m, l), Duration::from_secs(30), seed) {
+            match douyin::open_session(&state.cfg(), true, |m, l| state.log(m, l), Duration::from_secs(30), seed) {
                 Ok(ns) => { *session = ns; *sink = Arc::clone(&session.follow_sink); state.update(|p| { p.status = "running".into(); p.wait_text.clear(); }); return true; }
                 Err(e) => { state.log(&format!("重新打开浏览器失败：{e}"), "err"); return false; }
             }
@@ -174,7 +180,7 @@ fn reopen_session(state: &Arc<AppState>, session: &mut Session, sink: &mut Arc<M
     state.log(why, "warn");
     session.browser.close();
     let seed = Some(JumpSeed { accounts: accounts.to_vec(), total });
-    match crate::douyin::open_session(&state.cfg(), true, |m, l| state.log(m, l), Duration::from_secs(30), seed) {
+    match douyin::open_session(&state.cfg(), true, |m, l| state.log(m, l), Duration::from_secs(30), seed) {
         Ok(ns) => { *session = ns; *sink = Arc::clone(&session.follow_sink); true }
         Err(e) => { state.log(&format!("重新打开浏览器失败：{e}"), "err"); false }
     }
@@ -255,6 +261,7 @@ fn fetch_following_list(state: &Arc<AppState>, session: &mut Session) -> Result<
                 thread::sleep(Duration::from_millis(120));
                 continue;
             }
+            // 首屏（还没拿到任何一页）给 90 秒宽限；之后 45 秒无新响应就重开
             if idle_since.elapsed() > Duration::from_secs(if page_no == 0 { 90 } else { 45 }) {
                 if session.verify_visible() {
                     if !enter_verify_mode(state, session, &mut sink, &accounts, total) { stopped_by_user = true; break; }
@@ -281,17 +288,31 @@ fn fetch_following_list(state: &Arc<AppState>, session: &mut Session) -> Result<
     Ok(ListFetch { accounts, complete: done, full_read: true })
 }
 
-fn bulk_unfollowed(db: &crate::db::Db, secs: &[String], ts: Option<i64>) {
-    if secs.is_empty() { return; }
-    let _ = db.exec("BEGIN"); let (sql, head) = match ts {
+/// 批量标记 / 清除已取关：单个事务，出错回滚，避免半提交
+fn bulk_unfollowed(db: &crate::infra::db::Db, secs: &[String], ts: Option<i64>) -> Result<(), String> {
+    if secs.is_empty() { return Ok(()); }
+    let (sql, head) = match ts {
         Some(_) => ("UPDATE accounts SET unfollowed_at=? WHERE sec_uid IN (", vec![json!(ts.unwrap())]),
         None => ("UPDATE accounts SET unfollowed_at=NULL WHERE sec_uid IN (", vec![]),
     };
-    for chunk in secs.chunks(400) {
-        let ph = vec!["?"; chunk.len()].join(","); let mut params = head.clone(); params.extend(chunk.iter().map(|s| json!(s)));
-        if db.execute(&format!("{sql}{ph})"), &params).is_err() { break; }
+    db.exec("BEGIN")?;
+    let result = (|| -> Result<(), String> {
+        for chunk in secs.chunks(400) {
+            let ph = vec!["?"; chunk.len()].join(","); let mut params = head.clone(); params.extend(chunk.iter().map(|s| json!(s)));
+            db.execute(&format!("{sql}{ph})"), &params)?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(_) => db.exec("COMMIT"),
+        Err(e) => { let _ = db.exec("ROLLBACK"); Err(e) }
     }
-    let _ = db.exec("COMMIT");
+}
+fn write_reports_for(state: &Arc<AppState>) {
+    let cfg = state.cfg(); let rows = state.derive_rows();
+    if let Err(e) = report::write_reports(&cfg.out_dir, &rows, cfg.stale_days) {
+        state.log(&format!("写入报告失败：{e}"), "warn");
+    }
 }
 pub fn run_scan(state: Arc<AppState>, mut session: Session) {
     state.update(|p| {
@@ -306,7 +327,7 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
         state.log("未获取到任何关注账号，请确认已登录", "err"); state.notify("err", "未获取到任何关注账号，请确认已登录"); state.update(|p| p.status = "error".into()); return;
     }
     {
-        let db = state.db.lock().unwrap(); let now = now_sec();
+        let db = lock(&state.db); let now = now_sec();
         for a in &accounts {
             let _ = db.execute(
                 "INSERT INTO accounts (sec_uid, uid, nickname, home_url, avatar, aweme_count, first_seen_at) VALUES (?,?,?,?,?,?,?) \
@@ -317,15 +338,23 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
         }
     }
     if fetched.full_read && fetched.complete {
-        let db = state.db.lock().unwrap(); let now = now_sec(); let existing: Vec<String> = db.query("SELECT sec_uid FROM accounts", &[]).unwrap_or_default()
-            .into_iter().filter_map(|r| r.get(0).and_then(Value::as_str).map(str::to_string)).collect();
-        let marked: HashSet<String> = db.query("SELECT sec_uid FROM accounts WHERE unfollowed_at IS NOT NULL", &[]).unwrap_or_default()
-            .into_iter().filter_map(|r| r.get(0).and_then(Value::as_str).map(str::to_string)).collect();
+        let (existing, marked) = {
+            let db = lock(&state.db);
+            let existing: Vec<String> = db.query("SELECT sec_uid FROM accounts", &[]).unwrap_or_default()
+                .into_iter().filter_map(|r| r.get(0).and_then(Value::as_str).map(str::to_string)).collect();
+            let marked: HashSet<String> = db.query("SELECT sec_uid FROM accounts WHERE unfollowed_at IS NOT NULL", &[]).unwrap_or_default()
+                .into_iter().filter_map(|r| r.get(0).and_then(Value::as_str).map(str::to_string)).collect();
+            (existing, marked)
+        };
         let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect(); let live: HashSet<&str> = accounts.iter().map(|a| a.sec.as_str()).collect();
         let new_count = accounts.iter().filter(|a| !existing_set.contains(a.sec.as_str())).count();
         let gone: Vec<String> = existing.iter().filter(|s| !live.contains(s.as_str()) && !marked.contains(*s)).cloned().collect();
-        let back: Vec<String> = accounts.iter().filter(|a| marked.contains(&a.sec)).map(|a| a.sec.clone()).collect(); bulk_unfollowed(&db, &gone, Some(now));
-        bulk_unfollowed(&db, &back, None); state.log(&format!("关注列表差异（本次取到 {} 个）：新增 {} 个（按未检查处理），消失 {} 个（按已取关处理）",
+        let back: Vec<String> = accounts.iter().filter(|a| marked.contains(&a.sec)).map(|a| a.sec.clone()).collect();
+        let db = lock(&state.db);
+        if let Err(e) = bulk_unfollowed(&db, &gone, Some(now_sec())) { state.log(&format!("标记消失账号失败（已回滚）：{e}"), "warn"); }
+        if let Err(e) = bulk_unfollowed(&db, &back, None) { state.log(&format!("清除重新关注标记失败（已回滚）：{e}"), "warn"); }
+        drop(db);
+        state.log(&format!("关注列表差异（本次取到 {} 个）：新增 {} 个（按未检查处理），消失 {} 个（按已取关处理）",
             accounts.len(), new_count, gone.len()), "ok");
         if !back.is_empty() {
             state.log(&format!("其中 {} 个重新出现在列表里，已清除「已取关」标记", back.len()), "");
@@ -333,28 +362,28 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
     }
     let cfg = state.cfg(); let stale_sec = cfg.stale_days * 86400; let recheck_sec = cfg.recheck_hours.max(1) as i64 * 3600; let now = now_sec();
     let queue: Vec<Vec<Value>> = {
-        let db = state.db.lock().unwrap(); db.query(
+        let db = lock(&state.db); db.query(
             "SELECT sec_uid, uid, nickname, home_url, avatar, aweme_count FROM accounts \
              WHERE (last_update_ts IS NULL OR (? - last_update_ts) > ?) \
                AND (last_checked_at IS NULL OR (? - last_checked_at) > ?) \
              ORDER BY (last_checked_at IS NULL) DESC, last_checked_at ASC, (last_update_ts IS NULL) DESC, last_update_ts ASC",
             &[json!(now), json!(stale_sec), json!(now), json!(recheck_sec)],
         ).unwrap_or_default()
-    }; let db_total = state.db.lock().unwrap().query_int("SELECT COUNT(*) FROM accounts", &[]); state.log(&format!("待检查 {} 个｜跳过 {} 个（近 {} 天内已更新，或 {} 小时内已检查过）",
+    }; let db_total = lock(&state.db).query_int("SELECT COUNT(*) FROM accounts", &[]); state.log(&format!("待检查 {} 个｜跳过 {} 个（近 {} 天内已更新，或 {} 小时内已检查过）",
         queue.len(), db_total - queue.len() as i64, cfg.stale_days, cfg.recheck_hours), "");
     state.update(|p| {
         p.phase = format!("检查最新更新时间（阈值 {} 天）", cfg.stale_days); p.total = queue.len() as i64; p.checked = 0; p.stale = 0; p.active = 0; p.error = 0;
-    }); let mut batch_left = rnd(cfg.batch_min, cfg.batch_max); let mut rest_left = rnd(cfg.rest_min, cfg.rest_max); let mut rest_no = 0;
+    }); let mut batch_left = rnd_u32(cfg.batch_min, cfg.batch_max); let mut rest_left = rnd_u32(cfg.rest_min, cfg.rest_max); let mut rest_no = 0;
     if cfg.long_rest {
         state.log(&format!("预防性休息：每 {}-{} 个账号，主动暂停 {}-{} 分钟",
             cfg.rest_min, cfg.rest_max, cfg.rest_minutes_min, cfg.rest_minutes_max), "");
     }
-    let t0 = Instant::now(); let (mut i, mut s_stale, mut s_active, mut s_err) = (0i64, 0i64, 0i64, 0i64); let mut stale_list: Vec<Value> = Vec::new();
-    let mut error_list: Vec<Value> = Vec::new();
+    let t0 = Instant::now(); let (mut i, mut s_stale, mut s_active, mut s_err) = (0i64, 0i64, 0i64, 0i64);
     for row in &queue {
         if state.is_stopped() || !wait_pause(&state) { break; }
-        i += 1; let g = |k: usize| row.get(k).and_then(Value::as_str).unwrap_or("").to_string(); let (sec, uid, nick, home, avatar) = (g(0), g(1), g(2), g(3), g(4));
-        let aweme_count = g(5).parse::<i64>().unwrap_or(0); state.update(|p| p.current_account = if nick.is_empty() { sec.clone() } else { nick.clone() });
+        i += 1; let g = |k: usize| row.get(k).and_then(Value::as_str).unwrap_or("").to_string(); let (sec, _uid, nick, _home, _avatar) = (g(0), g(1), g(2), g(3), g(4));
+        let _ = g(5);
+        state.update(|p| p.current_account = if nick.is_empty() { sec.clone() } else { nick.clone() });
         let mut res = session.fetch_latest(&sec); let mut block_retry = 0;
         while res.blocked {
             block_retry += 1;
@@ -371,7 +400,7 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
         }
         state.update(|p| p.wait_text.clear());
         if state.is_stopped() { break; }
-        state.update(|p| p.status = "running".into()); let (status, days, note, ts): (&str, Option<i64>, String, Option<i64>) = if let Some(e) = &res.error {
+        state.update(|p| p.status = "running".into()); let (status, _days, note, ts): (&str, Option<i64>, String, Option<i64>) = if let Some(e) = &res.error {
             ("error", None, e.clone(), None)
         } else if res.sc != 0 {
             ("error", None, format!("接口码{}", res.sc), None)
@@ -381,23 +410,16 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
             let t = res.newest.unwrap(); let d = (now_sec() - t) / 86400;
             if d > cfg.stale_days { ("stale", Some(d), String::new(), Some(t)) } else { ("active", Some(d), String::new(), Some(t)) }
         }; {
-            let db = state.db.lock().unwrap(); let _ = db.execute(
+            let db = lock(&state.db); let _ = db.execute(
                 "UPDATE accounts SET last_update_ts=?, last_update_date=?, status=?, note=?, last_checked_at=? WHERE sec_uid=?",
                 &[ts.map(|t| json!(t)).unwrap_or(Value::Null), ts.map(|t| json!(day_str(t))).unwrap_or(Value::Null),
                   json!(status), json!(note), json!(now_sec()), json!(sec)],
             );
         }
         match status {
-            "stale" => {
-                s_stale += 1; stale_list.push(json!({ "nickname": nick, "uid": uid, "secUid": sec, "homeUrl": home, "avatar": avatar,
-                    "awemeCount": aweme_count, "lastPostDate": ts.map(day_str).unwrap_or_default(), "days": days }));
-                stale_list.sort_by(|a, b| b["days"].as_i64().unwrap_or(0).cmp(&a["days"].as_i64().unwrap_or(0))); state.update(|p| p.stale_list = stale_list.clone());
-            }
+            "stale" => s_stale += 1,
             "active" => s_active += 1,
-            _ => {
-                s_err += 1; error_list.push(json!({ "nickname": nick, "uid": uid, "secUid": sec, "homeUrl": home, "avatar": avatar, "note": note }));
-                state.update(|p| p.error_list = error_list.clone());
-            }
+            _ => s_err += 1,
         }
         let elapsed = t0.elapsed().as_secs_f64(); let rate = if elapsed > 0.0 { i as f64 / elapsed } else { 0.0 }; state.update(|p| {
             p.checked = i; p.stale = s_stale; p.active = s_active; p.error = s_err; p.rate = rate;
@@ -408,13 +430,13 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
         }
         batch_left = batch_left.saturating_sub(1);
         if batch_left == 0 {
-            batch_left = rnd(cfg.batch_min, cfg.batch_max);
-            if !wait_secs(&state, rnd(cfg.batch_pause_min, cfg.batch_pause_max) as u64, None) { break; }
-        } else { thread::sleep(Duration::from_millis(rnd(cfg.delay_min as u32, cfg.delay_max as u32) as u64)); }
+            batch_left = rnd_u32(cfg.batch_min, cfg.batch_max);
+            if !wait_secs(&state, rnd_u32(cfg.batch_pause_min, cfg.batch_pause_max) as u64, None) { break; }
+        } else { thread::sleep(Duration::from_millis(rnd_u32(cfg.delay_min as u32, cfg.delay_max as u32) as u64)); }
         if cfg.long_rest {
             rest_left = rest_left.saturating_sub(1);
             if rest_left == 0 {
-                rest_no += 1; let wait_min = rnd(cfg.rest_minutes_min, cfg.rest_minutes_max); rest_left = rnd(cfg.rest_min, cfg.rest_max);
+                rest_no += 1; let wait_min = rnd_u32(cfg.rest_minutes_min, cfg.rest_minutes_max); rest_left = rnd_u32(cfg.rest_min, cfg.rest_max);
                 state.log(&format!("预防性休息（第 {rest_no} 次）：主动暂停 {wait_min} 分钟，避免触发风控"), "warn"); state.update(|p| p.status = "waiting".into());
                 let ok = wait_secs(&state, wait_min as u64 * 60, Some(&|s| {
                     format!("预防性休息（第 {rest_no} 次）｜{} 后自动继续｜已检查 {i} 个", fmt_duration(s))
@@ -424,25 +446,25 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
             }
         }
     }
-    let _ = report::write_reports(&state); state.update(|p| p.status = if state.is_stopped() { "stopped".into() } else { "done".into() });
+    write_reports_for(&state); state.update(|p| p.status = if state.is_stopped() { "stopped".into() } else { "done".into() });
     state.update(|p| p.current_account = "已完成".into()); state.log(&format!("本轮结束：检查 {i} 个｜停更 {s_stale}｜正常 {s_active}｜异常 {s_err}"), "ok");
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Db;
+    use crate::infra::db::Db;
     #[test]
     fn bulk_mark_and_clear_across_batches() {
         let dir = std::env::temp_dir().join("dyc_test_bulk_mark"); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(dir.join("t.db").to_str().unwrap()).unwrap(); let all: Vec<String> = (0..1000).map(|i| format!("SEC{i}")).collect();
         for s in &all { db.execute("INSERT INTO accounts (sec_uid) VALUES (?)", &[json!(s)]).unwrap(); }
-        bulk_unfollowed(&db, &all, Some(12345)); assert_eq!(db.query_int("SELECT COUNT(*) FROM accounts WHERE unfollowed_at=12345", &[]), 1000);
-        bulk_unfollowed(&db, &all, None); assert_eq!(db.query_int("SELECT COUNT(*) FROM accounts WHERE unfollowed_at IS NOT NULL", &[]), 0);
-        bulk_unfollowed(&db, &[], Some(1)); drop(db); let _ = std::fs::remove_dir_all(&dir);
+        bulk_unfollowed(&db, &all, Some(12345)).unwrap(); assert_eq!(db.query_int("SELECT COUNT(*) FROM accounts WHERE unfollowed_at=12345", &[]), 1000);
+        bulk_unfollowed(&db, &all, None).unwrap(); assert_eq!(db.query_int("SELECT COUNT(*) FROM accounts WHERE unfollowed_at IS NOT NULL", &[]), 0);
+        bulk_unfollowed(&db, &[], Some(1)).unwrap(); drop(db); let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn resume_window_is_twelve_hours() {
-        use crate::config::Config;
+        use crate::base::config::Config;
         let dir = std::env::temp_dir().join("dyc_test_resume"); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = Config::default(); cfg.out_dir = dir.clone();
         let db = Db::open(dir.join("t.db").to_str().unwrap()).unwrap();
@@ -456,5 +478,13 @@ mod tests {
         let c2 = load_cache(&state);
         assert_eq!(c2.offset, 0); assert!(c2.full_read); assert!(c2.accounts.is_empty());
         drop(state); let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn parse_follow_page_extracts_fields() {
+        let body = r#"{"status_code":0,"followings":[{"sec_uid":"S1","uid":"42","nickname":"n","aweme_count":3,"avatar_thumb":{"url_list":["http://a"]}}],"has_more":true,"total":100,"offset":20}"#;
+        let (list, has_more, total, off) = parse_follow_page(body).unwrap();
+        assert_eq!(list.len(), 1); assert_eq!(list[0].sec, "S1"); assert_eq!(list[0].uid, "42"); assert_eq!(list[0].avatar, "http://a");
+        assert!(has_more); assert_eq!(total, 100); assert_eq!(off, 20);
+        assert!(parse_follow_page(r#"{"status_code":8}"#).is_err());
     }
 }

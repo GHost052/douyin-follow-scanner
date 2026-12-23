@@ -1,4 +1,4 @@
-//! SQLite 数据层：运行时动态加载 Windows 自带的 winsqlite3.dll。
+//! SQLite 数据层：运行时动态加载 Windows 自带的 winsqlite3.dll。只依赖标准库。
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_uchar, c_void};
 use std::ptr;
@@ -87,6 +87,13 @@ CREATE TABLE IF NOT EXISTS accounts (
 const MIGRATIONS: &[&str] = &[
     "ALTER TABLE accounts ADD COLUMN unfollowed_at INTEGER",
 ];
+/// 去掉字符串里的 NUL 字节：SQLite 文本绑定遇到内嵌 \0 会失败，截断到第一个 \0 更安全
+fn c_string(s: &str) -> Result<CString, String> {
+    match CString::new(s) {
+        Ok(c) => Ok(c),
+        Err(_) => CString::new(s.split('\0').next().unwrap_or("")).map_err(|e| e.to_string()),
+    }
+}
 pub struct Db {
     raw: *mut Sqlite3,
 }
@@ -98,9 +105,13 @@ impl Db {
         let c_path = CString::new(path).map_err(|e| e.to_string())?; let mut raw: *mut Sqlite3 = ptr::null_mut();
         let rc = unsafe { (api.open)(c_path.as_ptr(), &mut raw) };
         if rc != SQLITE_OK || raw.is_null() {
+            if !raw.is_null() { unsafe { (api.close)(raw); } }
             return Err(format!("打开数据库失败（错误码 {rc}）"));
         }
-        let db = Db { raw }; db.exec("PRAGMA journal_mode=WAL;")?; db.exec(SCHEMA)?;
+        let db = Db { raw };
+        if let Err(e) = db.exec("PRAGMA journal_mode=WAL;").and_then(|_| db.exec(SCHEMA)) {
+            return Err(e);
+        }
         for m in MIGRATIONS {
             let _ = db.exec(m); // 字段已存在时报错，忽略
         }
@@ -115,11 +126,7 @@ impl Db {
     fn last_error(&self) -> String {
         let Ok(api) = api() else { return "未知错误".into() }; unsafe {
             let p = (api.errmsg)(self.raw);
-            if p.is_null() {
-                "未知错误".into()
-            } else {
-                CStr::from_ptr(p).to_string_lossy().to_string()
-            }
+            if p.is_null() { "未知错误".into() } else { CStr::from_ptr(p).to_string_lossy().to_string() }
         }
     }
     pub fn exec(&self, sql: &str) -> Result<(), String> {
@@ -135,13 +142,13 @@ impl Db {
                 match v {
                     Value::Null => (api.bind_null)(stmt, idx),
                     Value::Bool(b) => (api.bind_int64)(stmt, idx, if *b { 1 } else { 0 }),
-                    Value::Number(n) => (api.bind_int64)(stmt, idx, n.as_i64().unwrap_or(0)),
-                    Value::String(s) => {
-                        let c = CString::new(s.as_str()).map_err(|e| e.to_string())?; (api.bind_text)(stmt, idx, c.as_ptr(), -1, TRANSIENT)
-                    }
-                    other => {
-                        let c = CString::new(other.to_string()).map_err(|e| e.to_string())?; (api.bind_text)(stmt, idx, c.as_ptr(), -1, TRANSIENT)
-                    }
+                    Value::Number(n) => match n.as_i64() {
+                        Some(x) => (api.bind_int64)(stmt, idx, x),
+                        // 非整数按文本绑定，避免静默变成 0
+                        None => { let c = c_string(&n.to_string())?; (api.bind_text)(stmt, idx, c.as_ptr(), -1, TRANSIENT) }
+                    },
+                    Value::String(s) => { let c = c_string(s)?; (api.bind_text)(stmt, idx, c.as_ptr(), -1, TRANSIENT) }
+                    other => { let c = c_string(&other.to_string())?; (api.bind_text)(stmt, idx, c.as_ptr(), -1, TRANSIENT) }
                 }
             };
             if rc != SQLITE_OK {
@@ -171,9 +178,7 @@ impl Db {
                             let p = unsafe { (api.column_text)(stmt, c) }; let s = if p.is_null() {
                                 String::new()
                             } else {
-                                unsafe { CStr::from_ptr(p as *const c_char) }
-                                    .to_string_lossy()
-                                    .to_string()
+                                unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy().to_string()
                             }; row.push(Value::String(s));
                         }
                     }
@@ -185,12 +190,23 @@ impl Db {
             Ok(())
         })(); unsafe { (api.finalize)(stmt) }; result.map(|_| rows)
     }
+    /// 读取一行里的多个整数列（SUM/COUNT 等聚合结果），避免先转字符串再 parse
+    pub fn query_int_row(&self, sql: &str, params: &[Value]) -> Result<Vec<i64>, String> {
+        let api = api()?; let stmt = self.prepare(sql)?; let mut out = Vec::new(); let result = (|| -> Result<(), String> {
+            Self::bind(api, stmt, params)?;
+            let rc = unsafe { (api.step)(stmt) };
+            if rc == SQLITE_ROW {
+                let n = unsafe { (api.column_count)(stmt) };
+                for c in 0..n {
+                    let ty = unsafe { (api.column_type)(stmt, c) };
+                    out.push(if ty == SQLITE_NULL { 0 } else { unsafe { (api.column_int64)(stmt, c) } });
+                }
+            } else if rc != SQLITE_DONE { return Err(self.last_error()); }
+            Ok(())
+        })(); unsafe { (api.finalize)(stmt) }; result.map(|_| out)
+    }
     pub fn query_int(&self, sql: &str, params: &[Value]) -> i64 {
-        let Ok(api) = api() else { return 0 }; let Ok(stmt) = self.prepare(sql) else { return 0 }; let mut out = 0i64;
-        if Self::bind(api, stmt, params).is_ok() && unsafe { (api.step)(stmt) } == SQLITE_ROW {
-            out = unsafe { (api.column_int64)(stmt, 0) };
-        }
-        unsafe { (api.finalize)(stmt) }; out
+        self.query_int_row(sql, params).ok().and_then(|v| v.first().copied()).unwrap_or(0)
     }
     fn prepare(&self, sql: &str) -> Result<*mut Sqlite3Stmt, String> {
         let api = api()?; let c_sql = CString::new(sql).map_err(|e| e.to_string())?; let mut stmt: *mut Sqlite3Stmt = ptr::null_mut(); let rc = unsafe {

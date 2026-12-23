@@ -1,13 +1,17 @@
 //! 抖音关注清理助手 —— 轻量原生桌面应用。
+//!
+//! 分层（依赖方向自上而下，无环）：
+//!   base   （L0）工具函数、配置
+//!   infra  （L1）SQLite、CDP 浏览器封装
+//!   domain （L2）抖音会话 / 关注列表闸门 / 取关模板
+//!   app    （L3）共享状态、扫描与取关编排、报告、本地 HTTP 服务
+//!   main         组装入口与窗口
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod cdp;
-mod config;
-mod db;
-mod douyin;
-mod report;
-mod scanner;
-mod server;
-mod state;
+mod app;
+mod base;
+mod domain;
+mod infra;
+
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tao::dpi::LogicalSize;
@@ -17,18 +21,43 @@ use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
 #[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
+
+use app::state::AppState;
+use base::config::Config;
+use base::util::lock;
+use infra::{cdp, db};
+
+/// panic 时写一份到临时目录，避免 release（panic = "abort"）下无迹可查
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("[{:?}] {}\n", std::time::SystemTime::now(), info);
+        let path = std::env::temp_dir().join("douyin-follow-cleaner-panic.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write; let _ = f.write_all(msg.as_bytes());
+        }
+        eprintln!("{msg}");
+        prev(info);
+    }));
+}
 fn main() {
-    let cfg = config::Config::load();
+    install_panic_hook();
+    let cfg = Config::load();
     if std::fs::create_dir_all(&cfg.out_dir).is_err() {
         eprintln!("无法创建数据目录：{}", cfg.out_dir.display());
     }
-    let db_path = cfg.out_dir.join("douyin_accounts.db"); let db = match db::Db::open(&db_path.to_string_lossy()) {
+    let db_path = cfg.out_dir.join("douyin_accounts.db");
+    let db = match db::Db::open(&db_path.to_string_lossy()) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("打开数据库失败：{e}"); std::process::exit(1);
         }
-    }; let state = Arc::new(state::AppState::new(cfg, db)); state.load_settings(); state.load_locked(); state.log("抖音关注清理助手已启动", "ok");
-    state.log(&format!("数据目录：{}", state.cfg().out_dir.display()), ""); let port = server::start(Arc::clone(&state));
+    };
+    let state = Arc::new(AppState::new(cfg, db));
+    state.load_settings(); state.load_locked(); state.reload_template(); state.load_uf_queue();
+    state.log("抖音关注清理助手已启动", "ok");
+    state.log(&format!("数据目录：{}", state.cfg().out_dir.display()), "");
+    let port = app::server::start(Arc::clone(&state));
     if port == 0 {
         state.log("界面服务启动失败，退出", "err"); return;
     }
@@ -66,11 +95,10 @@ fn run_window(state: Arc<AppState>, port: u16) {
             state.log("正在退出，清理浏览器进程与资源…", "");
             state.stopped.store(true, Ordering::SeqCst); state.paused.store(false, Ordering::SeqCst); state.unfollow_stop.store(true, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(300));
-            { let db = state.db.lock().unwrap(); let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); }
+            { let db = lock(&state.db); let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); }
             cdp::cleanup_all(&state.cfg().out_dir);
             state.log("已清理进程与资源，退出", "ok");
             std::process::exit(0);
         }
     });
 }
-use state::AppState;

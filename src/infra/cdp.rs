@@ -1,4 +1,4 @@
-//! 极简 CDP 客户端：直接驱动系统已装的 Edge / Chrome。
+//! 极简 CDP 客户端：直接驱动系统已装的 Edge / Chrome。只依赖标准库、tungstenite 与基础层。
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::{Message, Role, WebSocket};
+use crate::base::util::lock;
+
 type Handler = Arc<dyn Fn(Value, String) + Send + Sync>;
+
 pub fn find_browser(channel: &str, explicit: Option<&str>) -> Option<String> {
     if let Some(p) = explicit {
         if std::path::Path::new(p).is_file() { return Some(p.to_string()); }
@@ -57,14 +60,25 @@ fn free_port() -> u16 {
 fn port_alive(port: u16) -> bool {
     TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(400)).is_ok()
 }
+/// netstat 行里本地监听端口是否精确等于 port（避免 :933 误匹配 :9333）
+fn netstat_local_port(line: &str) -> Option<u16> {
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 5 || !cols[3].eq_ignore_ascii_case("LISTENING") { return None; }
+    let (_, port) = cols[1].rsplit_once(':')?;
+    port.parse::<u16>().ok()
+}
+/// 只杀「确实在监听该 DevTools 端口」的浏览器进程：先确认 /json/version 可访问，
+/// 再按 netstat 精确端口匹配 PID，只杀该 PID（不带 /T，不连带子进程与无关进程）。
 pub fn force_kill_by_port(port: u16) {
     #[cfg(windows)]
     {
+        if http_get(&format!("http://127.0.0.1:{port}/json/version")).is_err() { return; }
         let Ok(out) = Command::new("netstat").args(["-ano", "-p", "TCP"]).output() else { return };
         for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if line.contains(&format!(":{port}")) && line.to_uppercase().contains("LISTENING") {
-                if let Some(pid) = line.split_whitespace().last() {
-                    if pid.chars().all(|c| c.is_ascii_digit()) && pid != "0" { let _ = Command::new("taskkill").args(["/F", "/T", "/PID", pid]).output(); }
+            if netstat_local_port(line) != Some(port) { continue; }
+            if let Some(pid) = line.split_whitespace().last() {
+                if pid.chars().all(|c| c.is_ascii_digit()) && pid != "0" {
+                    let _ = Command::new("taskkill").args(["/F", "/PID", pid]).output();
                 }
             }
         }
@@ -84,6 +98,7 @@ fn read_saved_port(dir: &str) -> Option<u16> {
     std::fs::read_to_string(port_file(dir)).ok()?.split_whitespace().next()?.parse().ok()
 }
 fn save_port(dir: &str, port: u16) { let _ = std::fs::write(port_file(dir), port.to_string()); }
+fn clear_port(dir: &str) { let _ = std::fs::remove_file(port_file(dir)); }
 fn close_stale_instance(dir: &str) {
     let Some(port) = read_saved_port(dir) else { return };
     if !port_alive(port) { clear_port(dir); return; }
@@ -98,29 +113,32 @@ fn close_stale_instance(dir: &str) {
     if port_alive(port) { force_kill_by_port(port); }
     clear_port(dir);
 }
-fn clear_port(dir: &str) { let _ = std::fs::remove_file(port_file(dir)); }
 fn ensure_profile_free(dir: &str) {
-    let d = std::path::Path::new(dir); let lock = d.join("lockfile");
-    if !lock.exists() { return; }
+    let d = std::path::Path::new(dir); let lock_path = d.join("lockfile");
+    if !lock_path.exists() { return; }
     let probe = d.join("lockfile.probe");
-    if std::fs::rename(&lock, &probe).is_ok() {
-        let _ = std::fs::rename(&probe, &lock); return;
+    if std::fs::rename(&lock_path, &probe).is_ok() {
+        let _ = std::fs::rename(&probe, &lock_path); return;
     }
     kill_browsers_using_profile(dir); thread::sleep(Duration::from_millis(800));
 }
+/// 结束使用指定 --user-data-dir 的浏览器进程（精确匹配目录，不用通配符，不碰其它应用/用户浏览器）
 fn kill_browsers_using_profile(dir: &str) {
     #[cfg(windows)]
     {
-        let escaped = dir.replace('\'', "''"); let script = format!(
-            "Get-CimInstance Win32_Process -Filter \"name='msedge.exe' or name='chrome.exe'\" -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.CommandLine -like '*{escaped}*' }} | \
+        let esc = dir.replace('\'', "''");
+        let script = format!(
+            "$pat = '--user-data-dir=\"?' + [regex]::Escape('{esc}') + '\"?(\\s|$)'; \
+             Get-CimInstance Win32_Process -Filter \"name='msedge.exe' or name='chrome.exe'\" -ErrorAction SilentlyContinue | \
+             Where-Object {{ $_.CommandLine -and $_.CommandLine -match $pat }} | \
              ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
-        ); let _ = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output();
+        );
+        let _ = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output();
     }
     #[cfg(not(windows))]
-    { let _ = Command::new("pkill").arg("-f").arg(dir).output(); }
+    { let _ = Command::new("pkill").arg("-f").arg(format!("--user-data-dir={dir}")).output(); }
 }
-/// 退出时清理本应用启动的所有浏览器进程与临时文件。
+/// 退出时清理本应用启动的浏览器进程与临时文件。
 pub fn cleanup_all(out_dir: &std::path::Path) {
     let out_dir = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
     let profile = out_dir.join("profile").to_string_lossy().to_string();
@@ -142,25 +160,14 @@ pub fn cleanup_all(out_dir: &std::path::Path) {
     }
     remove_stale_locks(&profile);
     if !need_sweep { return; }
-    #[cfg(windows)]
-    {
-        let wv = out_dir.join("webview2").to_string_lossy().to_string();
-        let esc = |x: &str| x.replace('\'', "''");
-        let script = format!(
-            "Get-CimInstance Win32_Process -Filter \"name='msedge.exe' or name='chrome.exe' or name='msedgewebview2.exe'\" -ErrorAction SilentlyContinue | \
-             Where-Object {{ $_.CommandLine -like '*{}*' -or $_.CommandLine -like '*{}*' }} | \
-             ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
-            esc(&profile), esc(&wv));
-        let _ = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output();
-    }
-    #[cfg(not(windows))]
-    { let _ = Command::new("pkill").arg("-f").arg(&profile).output(); }
+    kill_browsers_using_profile(&profile);
 }
 pub struct Cdp {
     tx: Sender<Message>,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, Sender<Value>>>,
     handlers: Mutex<HashMap<(String, String), Vec<Handler>>>,
+    once: Mutex<HashMap<(String, String), Handler>>,
     closed: AtomicBool,
 }
 impl Cdp {
@@ -171,7 +178,7 @@ impl Cdp {
         let read_half = raw.try_clone().map_err(|e| e.to_string())?; let reader = WebSocket::from_raw_socket(read_half, Role::Client, None);
         let writer = WebSocket::from_raw_socket(raw, Role::Client, None); let (tx, rx) = mpsc::channel::<Message>(); let me = Arc::new(Cdp {
             tx, next_id: AtomicU64::new(0), pending: Mutex::new(HashMap::new()),
-            handlers: Mutex::new(HashMap::new()), closed: AtomicBool::new(false),
+            handlers: Mutex::new(HashMap::new()), once: Mutex::new(HashMap::new()), closed: AtomicBool::new(false),
         }); thread::spawn(move || {
             let mut writer = writer;
             while let Ok(msg) = rx.recv() {
@@ -192,37 +199,49 @@ impl Cdp {
                 }
             }
             state.closed.store(true, Ordering::SeqCst);
-            for (_, tx) in state.pending.lock().unwrap().drain() { let _ = tx.send(Value::Null); }
+            for (_, tx) in lock(&state.pending).drain() { let _ = tx.send(Value::Null); }
         }); Ok(me)
     }
     fn dispatch(&self, raw: &str) {
         let Ok(v) = serde_json::from_str::<Value>(raw) else { return };
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
-            if let Some(tx) = self.pending.lock().unwrap().remove(&id) { let _ = tx.send(v); }
+            if let Some(tx) = lock(&self.pending).remove(&id) { let _ = tx.send(v); }
             return;
         }
-        let Some(method) = v.get("method").and_then(Value::as_str) else { return }; let session = v.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
-        let params = v.get("params").cloned().unwrap_or(Value::Null); let handlers = self.handlers.lock().unwrap();
-        for key in [(session, method.to_string()), ("*".to_string(), method.to_string())] {
-            if let Some(list) = handlers.get(&key) {
-                for f in list { f(params.clone(), key.0.clone()); }
-            }
+        let Some(method) = v.get("method").and_then(Value::as_str) else { return };
+        let session = v.get("sessionId").and_then(Value::as_str).unwrap_or("").to_string();
+        let params = v.get("params").cloned().unwrap_or(Value::Null);
+        // 先在锁内拷贝回调清单（并取走一次性回调），释放锁后再调用：
+        // 回调里可以安全地再次注册监听或取其它锁，不会自死锁。
+        let mut calls: Vec<(Handler, String)> = Vec::new();
+        for key in [(session.clone(), method.to_string()), ("*".to_string(), method.to_string())] {
+            let list = lock(&self.handlers).get(&key).map(|l| l.to_vec()).unwrap_or_default();
+            for f in list { calls.push((f, key.0.clone())); }
+            if let Some(f) = lock(&self.once).remove(&key) { calls.push((f, key.0.clone())); }
         }
+        for (f, s) in calls { f(params.clone(), s); }
     }
     pub fn on<F>(&self, method: &str, session: &str, f: F)
     where F: Fn(Value) + Send + Sync + 'static {
-        let handler: Handler = Arc::new(move |p, _s| f(p)); self.handlers.lock().unwrap().entry((session.to_string(), method.to_string())).or_default().push(handler);
+        let handler: Handler = Arc::new(move |p, _s| f(p));
+        lock(&self.handlers).entry((session.to_string(), method.to_string())).or_default().push(handler);
+    }
+    /// 只触发一次的监听（例如页面加载完成），触发后自动移除，避免重复 goto 累积回调
+    pub fn on_once<F>(&self, method: &str, session: &str, f: F)
+    where F: Fn(Value) + Send + Sync + 'static {
+        let handler: Handler = Arc::new(move |p, _s| f(p));
+        lock(&self.once).insert((session.to_string(), method.to_string()), handler);
     }
     pub fn send(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value, String> {
         self.send_timeout(method, params, session, Duration::from_secs(30))
     }
     pub fn send_timeout(&self, method: &str, params: Value, session: Option<&str>, timeout: Duration) -> Result<Value, String> {
         if self.closed.load(Ordering::SeqCst) { return Err("CDP 连接已断开".into()); }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1; let (tx, rx) = mpsc::channel(); self.pending.lock().unwrap().insert(id, tx);
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1; let (tx, rx) = mpsc::channel(); lock(&self.pending).insert(id, tx);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session { msg["sessionId"] = json!(s); }
         if self.tx.send(Message::text(msg.to_string())).is_err() {
-            self.pending.lock().unwrap().remove(&id);
+            lock(&self.pending).remove(&id);
             return Err("CDP 写入失败".into());
         }
         match rx.recv_timeout(timeout) {
@@ -232,7 +251,7 @@ impl Cdp {
                 Ok(v.get("result").cloned().unwrap_or(Value::Null))
             }
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id); Err(format!("CDP 超时: {method}"))
+                lock(&self.pending).remove(&id); Err(format!("CDP 超时: {method}"))
             }
         }
     }
@@ -265,12 +284,12 @@ impl Page {
         }
         Ok(res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null))
     }
-    /// 用 Fetch 域拦截匹配 url 的请求并暂停，返回被暂停的 requestId 队列，由调用方控制放行节奏
+    /// 读取某个已完成请求的响应体
     pub fn response_body(&self, request_id: &str) -> Result<String, String> {
         let res = self.cdp.send_timeout("Network.getResponseBody", json!({ "requestId": request_id }), Some(&self.session_id), Duration::from_secs(10))?;
         Ok(res.get("body").and_then(Value::as_str).unwrap_or("").to_string())
     }
-    /// 在请求阶段拦截匹配的请求（不自动放行），由主线程调用 serve_intercepted 处理
+    /// 在请求阶段拦截匹配的请求（不自动放行），返回被暂停的 (requestId, url) 队列，由调用方控制放行节奏
     pub fn intercept_requests(&self, url_part: &str) -> Arc<Mutex<Vec<(String, String)>>> {
         let q: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
         let _ = self.cdp.send("Fetch.enable", json!({ "patterns": [{ "urlPattern": format!("*{url_part}*"), "requestStage": "Request" }] }), Some(&self.session_id));
@@ -278,7 +297,7 @@ impl Page {
         self.cdp.on("Fetch.requestPaused", &self.session_id, move |ev| {
             let id = ev.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
             let url = ev.get("request").and_then(|r| r.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
-            if !id.is_empty() { qq.lock().unwrap().push((id, url)); }
+            if !id.is_empty() { lock(&qq).push((id, url)); }
         });
         q
     }
@@ -297,11 +316,12 @@ impl Page {
     }
     pub fn stop_intercept(&self) { let _ = self.cdp.send_timeout("Fetch.disable", json!({}), Some(&self.session_id), Duration::from_secs(5)); }
     pub fn goto(&self, url: &str) {
-        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new())); let d = Arc::clone(&done); self.cdp.on("Page.loadEventFired", &self.session_id, move |_| {
-            let (m, c) = &*d; *m.lock().unwrap() = true; c.notify_all();
+        let done = Arc::new((Mutex::new(false), std::sync::Condvar::new())); let d = Arc::clone(&done);
+        self.cdp.on_once("Page.loadEventFired", &self.session_id, move |_| {
+            let (m, c) = &*d; *lock(m) = true; c.notify_all();
         });
         if self.cdp.send("Page.navigate", json!({ "url": url }), Some(&self.session_id)).is_err() { return; }
-        let (m, c) = &*done; let guard = m.lock().unwrap();
+        let (m, c) = &*done; let guard = lock(m);
         if !*guard { let _ = c.wait_timeout(guard, Duration::from_secs(30)); }
     }
 }
@@ -371,7 +391,7 @@ impl Browser {
             let buf = Arc::clone(&stderr_buf); thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 for line in BufReader::new(err).lines() {
-                    let Ok(l) = line else { break }; let mut b = buf.lock().unwrap(); b.push_str(&l); b.push('\n');
+                    let Ok(l) = line else { break }; let mut b = lock(&buf); b.push_str(&l); b.push('\n');
                     if b.len() > 4000 {
                         let cut = b.len() - 4000; b.drain(0..cut);
                     }
@@ -390,7 +410,7 @@ impl Browser {
             thread::sleep(Duration::from_millis(250));
         }
         if ws_url.is_empty() {
-            force_kill_by_port(port); let collected = stderr_buf.lock().unwrap().clone();
+            force_kill_by_port(port); let collected = lock(&stderr_buf).clone();
             let detail = collected.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ｜ ");
             let tail: String = detail.chars().rev().take(300).collect::<String>().chars().rev().collect();
             return Err(format!("浏览器启动失败：{}", if tail.trim().is_empty() {
@@ -425,28 +445,28 @@ impl Browser {
         let p1 = Arc::clone(&pending);
         self.cdp.on("Network.requestWillBeSent", &page.session_id, move |p| {
             let url = p.get("request").and_then(|r| r.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
-            if let Some(id) = p.get("requestId").and_then(Value::as_str) { p1.lock().unwrap().insert(id.to_string(), (url, 0)); }
+            if let Some(id) = p.get("requestId").and_then(Value::as_str) { lock(&p1).insert(id.to_string(), (url, 0)); }
         });
         let p2 = Arc::clone(&pending);
         self.cdp.on("Network.responseReceived", &page.session_id, move |p| {
             if let Some(id) = p.get("requestId").and_then(Value::as_str) {
                 let status = p.get("response").and_then(|r| r.get("status")).and_then(Value::as_i64).unwrap_or(0);
-                if let Some(e) = p2.lock().unwrap().get_mut(id) { e.1 = status; }
+                if let Some(e) = lock(&p2).get_mut(id) { e.1 = status; }
             }
         });
         let (p3, part, s) = (Arc::clone(&pending), url_part.to_string(), Arc::clone(&sink));
         self.cdp.on("Network.loadingFinished", &page.session_id, move |p| {
             if let Some(id) = p.get("requestId").and_then(Value::as_str) {
-                if let Some((url, status)) = p3.lock().unwrap().remove(id) {
-                    if url.contains(&part) { s.lock().unwrap().push((id.to_string(), status)); }
+                if let Some((url, status)) = lock(&p3).remove(id) {
+                    if url.contains(&part) { lock(&s).push((id.to_string(), status)); }
                 }
             }
         });
         let (p4, part2, s2) = (Arc::clone(&pending), url_part.to_string(), Arc::clone(&sink));
         self.cdp.on("Network.loadingFailed", &page.session_id, move |p| {
             if let Some(id) = p.get("requestId").and_then(Value::as_str) {
-                if let Some((url, _)) = p4.lock().unwrap().remove(id) {
-                    if url.contains(&part2) { s2.lock().unwrap().push((id.to_string(), -1)); }
+                if let Some((url, _)) = lock(&p4).remove(id) {
+                    if url.contains(&part2) { lock(&s2).push((id.to_string(), -1)); }
                 }
             }
         });
@@ -483,4 +503,18 @@ pub fn http_get(url: &str) -> Result<String, String> {
     stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n").as_bytes())
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new(); let _ = stream.read_to_end(&mut buf); Ok(String::from_utf8_lossy(&buf).split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn netstat_port_match_is_exact() {
+        let l = "  TCP    127.0.0.1:933            0.0.0.0:0              LISTENING       1234";
+        assert_eq!(netstat_local_port(l), Some(933));
+        let l2 = "  TCP    127.0.0.1:9333           0.0.0.0:0              LISTENING       5678";
+        assert_eq!(netstat_local_port(l2), Some(9333));
+        assert_ne!(netstat_local_port(l2), Some(933));
+        assert_eq!(netstat_local_port("  TCP    127.0.0.1:933    127.0.0.1:5000   ESTABLISHED  1"), None);
+    }
 }

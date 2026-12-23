@@ -115,7 +115,7 @@
   </div>
 </main>
 <script>
-let S = {}, TYPE = 'stale', ROWS = []; const $ = id => document.getElementById(id);
+let S = {}, TYPE = 'stale', ROWS = [], LOGS = [], LOG_SEQ = 0, LOG_BOOT = ''; const $ = id => document.getElementById(id);
 const STATUS_TEXT = {idle:'空闲',running:'扫描中',paused:'已暂停',waiting:'等待中',verify:'等待验证',done:'已完成',stopped:'已停止',error:'出错了',need_login:'需要登录',starting:'启动中'}; function fmtDur(s){
   if(s==null) return '—'; s = Math.max(0, Math.floor(s)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), ss = s%60;
   return h ? h+'时'+m+'分' : m ? m+'分'+ss+'秒' : ss+'秒';
@@ -161,7 +161,7 @@ function render(){
   }
   const bn = $('banner'); if(sc.waitText){ bn.style.display='block'; bn.innerHTML = esc(sc.waitText); }
   else if(st==='need_login'){ bn.style.display='block'; bn.innerHTML = '尚未登录，请点击上方「登录抖音」'; }
-  else bn.style.display='none'; syncUnfollowBar(); syncVerifyModal(); const log = $('log'), list = S.log || []; if(list.length){
+  else bn.style.display='none'; syncUnfollowBar(); syncVerifyModal(); const log = $('log'), list = LOGS; if(list.length){
     const stick = LOG_STICK, prevTop = log.scrollTop;
     log.innerHTML = list.map(l=>`<div class="${l.level||''}"><span class="t">${esc(l.t)}</span>${esc(l.msg)}</div>`).join('');
     log.scrollTop = stick ? log.scrollHeight : prevTop;
@@ -169,7 +169,14 @@ function render(){
 }
 async function refreshResults(){ await tick(); await loadResults(); }
 async function tick(){
-  S = await api('/api/state'); render(); syncLogPanel(); if((S.unfollow||{}).status === 'running') loadResults();
+  S = await api('/api/state?since='+LOG_SEQ);
+  const bootChanged = S.boot !== LOG_BOOT;
+  if(bootChanged){ LOG_BOOT = S.boot || ''; LOGS = []; LOG_SEQ = 0; }
+  else if((S.logMin||0) > LOG_SEQ + 1) LOGS = [];
+  if(S.log && S.log.length) LOGS = LOGS.concat(S.log);
+  if(LOGS.length > 400) LOGS = LOGS.slice(LOGS.length - 400);
+  if(typeof S.logSeq === 'number' && S.logSeq >= LOG_SEQ) LOG_SEQ = S.logSeq;
+  render(); syncLogPanel(); if((S.unfollow||{}).status === 'running') loadResults();
 }
 function setType(t){
   TYPE = t; document.querySelectorAll('.tabs button').forEach(b=>b.className = b.dataset.t===t?'on':''); syncOpenAllBtn(); syncUnfollowBar(); loadResults();
@@ -345,9 +352,9 @@ async function openAllHomepages(){
   OPEN_ALL.running = false; btn.textContent = '打开选中主页'; const sb = $('openAllStopBtn'); if(sb) sb.style.display = 'none'; renderResults();
   alert(OPEN_ALL.stop ? `已停止，共打开 ${opened} 个主页。` : `完成，共打开 ${opened} 个主页。`); OPEN_ALL.stop = false;
 }
-let UF_QUEUE = [], UF_RUN_TOTAL = 0; function ufRemaining(){
-  const u = (S && S.unfollow) || {}; if(u.status === 'running' || u.status === 'capturing') return 0; if(!UF_QUEUE.length) return 0;
-  return Math.max(0, UF_RUN_TOTAL - Math.min(u.done||0, UF_RUN_TOTAL));
+function ufRemaining(){
+  const u = (S && S.unfollow) || {}; if(u.status === 'running' || u.status === 'capturing') return 0;
+  return Math.max(0, u.remaining || 0);
 }
 function syncVerifyModal(){ const m = $('verifyModal'); if(!m) return; const show = !!(S && S.scan && S.scan.status === 'verify'); m.style.display = show ? 'flex' : 'none'; }
 async function verifyContinue(){ const b = $('verifyDone'); if(b){ b.disabled = true; b.textContent = '等待继续…'; } try { await api('/api/verify/done', 'POST'); } catch(e) {} setTimeout(()=>{ if(b){ b.disabled = false; b.textContent = '我已完成验证，继续'; } }, 2500); }
@@ -401,21 +408,18 @@ async function captureUnfollow(){
 }
 async function startUnfollow(){
   const u = (S && S.unfollow) || {}; if(!u.ready){ alert('尚未录制取关请求。请到「设置」页点「录制取关请求」。'); return; }
-  const rest = ufRemaining(); let targets; if(rest > 0){
-    const consumed = Math.min(u.done||0, UF_RUN_TOTAL); let queue = UF_QUEUE.slice(consumed); const lockedSet = new Set(ROWS.filter(r=>r.locked).map(r=>r.secUid));
-    const before = queue.length; queue = queue.filter(t => !lockedSet.has(t.secUid)); if(!queue.length){
-      alert(before ? '剩余待取关的账号都被锁定了。\n\n请先解锁，或改选其它账号。' : '没有待取关的账号了。'); return;
-    }
-    targets = queue; UF_QUEUE = queue; UF_RUN_TOTAL = targets.length; const dropped = before - queue.length;
-    if(!confirm(`继续取关剩余 ${targets.length} 个账号？\n\n（上一轮已完成 ${consumed} 个${dropped?`，跳过 ${dropped} 个已锁定`:''}）\n· 每个间隔 3~8 秒，每满 10 个再停 10~20 秒\n· 命中风控会立即自动停止\n\n确定继续？`)) return;
+  const rest = ufRemaining(); let body;
+  if(rest > 0){
+    if(!confirm(`继续取关剩余 ${rest} 个账号？\n\n（已锁定的账号会自动跳过）\n· 每个间隔 3~8 秒，每满 10 个再停 10~20 秒\n· 命中风控会立即自动停止\n\n确定继续？`)) return;
+    body = { resume: true };
   } else {
-    targets = selectedRows().filter(r => !r.locked && (r.uid || r.secUid)).map(r => ({uid: r.uid||'', secUid: r.secUid||''}));
+    const targets = selectedRows().filter(r => !r.locked && (r.uid || r.secUid)).map(r => ({uid: r.uid||'', secUid: r.secUid||''}));
     if(!targets.length){ alert('请先勾选要取关的账号（锁定的账号不能取关）'); return; }
     const n = targets.length; const etaMin = Math.round((n*5.5 + Math.floor(n/10)*15)/60);
     if(!confirm(`确定取关已勾选的 ${n} 个账号吗？\n\n· 此操作不可撤销\n· 按勾选顺序执行，每个间隔 3~8 秒，每满 10 个再停 10~20 秒\n· 预计耗时约 ${etaMin} 分钟（实际会略长，含请求耗时）\n· 命中风控会立即自动停止\n\n确定继续？`)) return;
-    UF_QUEUE = targets; UF_RUN_TOTAL = targets.length;
+    body = { targets };
   }
-  openUfModal(); const r = await api('/api/unfollow/start','POST',{targets}); if(r && r.ok === false){
+  openUfModal(); const r = await api('/api/unfollow/start','POST',body); if(r && r.ok === false){
     closeUfModal(); alert('取关未能开始：\n\n' + (r.message||'未知原因')); tick(); return;
   }
   tick(); setTimeout(tick, 600);
