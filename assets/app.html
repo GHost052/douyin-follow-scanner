@@ -101,11 +101,11 @@
         </div><div style="display:flex;align-items:center;gap:6px"><input id="setDays" type="number" min="1" max="3650" style="width:86px" oninput="onDaysInput(this.value)" /><span class="note">天</span>
         </div>
       </div>
-    </div><div class="field"><div><div class="lab">扫描速度</div><div class="desc">越慢越不容易触发抖音风控</div></div><div class="ctl"><select id="setSpeed"></select></div>
+    </div><div class="field"><div><div class="lab">扫描速度</div><div class="desc">越慢越不容易触发抖音风控</div></div><div class="ctl"><select id="setSpeed" onchange="autoSaveSettings()"></select></div>
     </div><div class="field"><div><div class="lab">取关请求录制</div><div class="desc">一键取关依赖这条录制下来的请求。抖音改版或长时间未用后可能失效，重新录制即可。<br>点下去会打开一个账号主页，请手动点一次「已关注 → 取消关注」。</div><div class="desc" id="ufTplInfo" style="margin-top:6px"></div>
       </div><div class="ctl"><button id="ufCapture" onclick="captureUnfollow()">录制取关请求</button></div>
     </div><div class="field"><div><div class="lab">数据目录</div><div class="desc">数据库与报告都保存在这里</div></div><div class="ctl"><span class="note" id="setDir">—</span></div>
-    </div><div class="rowline" style="margin-top:22px"><button class="primary" onclick="saveSettings()">保存设置</button></div><div class="warnbox"><p><b>使用须知与免责声明</b></p><p>本工具通过浏览器自动化读取你自己的抖音关注列表，仅用于个人整理关注列表。所有数据只保存在你的电脑本地，不会上传到任何服务器。</p>
+    </div><div class="rowline" style="margin-top:22px"><span class="note" id="setSaved">修改后自动保存</span></div><div class="warnbox"><p><b>使用须知与免责声明</b></p><p>本工具通过浏览器自动化读取你自己的抖音关注列表，仅用于个人整理关注列表。所有数据只保存在你的电脑本地，不会上传到任何服务器。</p>
       <p>自动化访问可能违反抖音用户协议，也可能触发风控（临时限制接口、要求验证码等）。请保持默认的"保守"速度，不要高频使用。使用风险由使用者自行承担。</p><p><b>关于取关：</b>本工具提供「一键取关」，它会用你自己录制的请求批量取消关注，属于不可逆操作。请务必先用 1 个账号验证效果，再考虑批量；批量时建议每次 20~50 个、分多天进行。取关频率过高可能触发风控，风险由使用者自行承担。</p>
     </div><div class="field"><div><div class="lab">从零开始</div><div class="desc">清空所有扫描数据、报告、列表缓存与设置，回到初始状态</div></div><div class="ctl"><button class="danger" onclick="clearData()">清空所有数据</button></div>
     </div><div class="field" style="border-bottom:none"><div><div class="lab">同时清除登录状态</div><div class="desc">勾选后下次使用需要重新扫码登录</div></div>
@@ -435,12 +435,12 @@ function syncDayTicks(n, keepCustom){
 function onDaysRange(i){
   const idx = Math.max(0, Math.min(DAY_CUSTOM, +i || 0)); const box = $('setDays');
   if(idx === DAY_CUSTOM){ if(!box.value) box.value = 60; } else { box.value = DAY_STEPS[idx]; }
-  syncDayTicks(box.value, true);
+  syncDayTicks(box.value, true); autoSaveSettings();
 }
 function pickDays(idx){ $('setDaysRange').value = idx; onDaysRange(idx); }
 function onDaysInput(v){
   const n = clampDays(v), r = $('setDaysRange'); const onCustom = (+r.value === DAY_CUSTOM), idx = DAY_STEPS.indexOf(n); if(idx < 0) r.value = DAY_CUSTOM;
-  else if(!onCustom) r.value = idx; syncDayTicks(n, true);
+  else if(!onCustom) r.value = idx; syncDayTicks(n, true); autoSaveSettings();
 }
 function fillSettings(){
   const s = S.settings || {}; const d = s.staleDays ?? 60; $('setDays').value = d; const idx = DAY_STEPS.indexOf(d);
@@ -456,9 +456,12 @@ function fillSettings(){
   const sel = $('setSpeed'); if(!sel.options.length) sel.innerHTML = (s.speedOptions||[]).map(o=>`<option value="${o.key}">${esc(o.label)}</option>`).join('');
   sel.value = s.speed || 'conservative';
 }
-async function saveSettings(){
-  const days = +$('setDays').value || 60; await api('/api/settings','POST',{staleDays: days, speed: $('setSpeed').value}); await tick(); await loadResults();
-  alert(`设置已保存\n\n超期阈值：${days} 天\n主页统计与列表已同步`);
+let SAVE_TIMER = null;
+function autoSaveSettings(){ clearTimeout(SAVE_TIMER); SAVE_TIMER = setTimeout(doSaveSettings, 400); }
+async function doSaveSettings(){
+  const days = clampDays($('setDays').value || 60), speed = $('setSpeed').value || 'standard';
+  await api('/api/settings','POST',{staleDays: days, speed}); await tick(); await loadResults();
+  const n = $('setSaved'); if(n) n.textContent = '已自动保存 ' + new Date().toLocaleTimeString('zh-CN');
 }
 async function clearData(){
   const alsoLogin = $('clearLogin').checked; if(!confirm(['确定从零开始？','','将清空：所有账号数据、扫描报告、导出文件、列表缓存、设置',

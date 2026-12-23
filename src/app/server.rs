@@ -74,7 +74,9 @@ pub fn start(state: Arc<AppState>) -> u16 {
     if port != want {
         state.log(&format!("端口 {want} 被占用，已自动改用 {port}"), "warn");
     }
-    let _ = app_html(&state.token); state.log(&format!("界面服务已启动：http://127.0.0.1:{port}/"), ""); thread::spawn(move || {
+    let _ = app_html(&state.token); state.log(&format!("界面服务已启动：http://127.0.0.1:{port}/"), "");
+    state.log(&format!("AI Agent 接口：GET http://127.0.0.1:{port}/api/agent/help（令牌文件：{}）", state.cfg().out_dir.join("agent_token.txt").display()), "");
+    thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             if CONNS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
                 CONNS.fetch_sub(1, Ordering::SeqCst);
@@ -131,11 +133,21 @@ fn parse_headers(lines: &mut std::str::Split<'_, &str>) -> Headers {
         if let Some((k, v)) = l.split_once(':') {
             let k = k.trim(); let v = v.trim();
             if k.eq_ignore_ascii_case("x-token") { h.token = v.to_string(); }
+            else if k.eq_ignore_ascii_case("authorization") {
+                // 兼容 AI Agent / 脚本常用的 Authorization: Bearer <token>
+                let t = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).unwrap_or(v);
+                h.token = t.trim().to_string();
+            }
             else if k.eq_ignore_ascii_case("host") { h.host = v.to_string(); }
             else if k.eq_ignore_ascii_case("origin") { h.origin = Some(v.to_string()); }
         }
     }
     h
+}
+/// 接口令牌校验：界面令牌（每次启动随机）与 Agent 令牌（数据目录 agent_token.txt，跨重启固定）都可用
+pub fn token_ok(provided: &str, ui_token: &str, agent_token: &str) -> bool {
+    let p = provided.trim();
+    !p.is_empty() && (p == ui_token || p == agent_token)
 }
 fn handle(state: Arc<AppState>, mut stream: TcpStream, port: u16) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(15)))?; stream.set_write_timeout(Some(Duration::from_secs(15)))?; let Some((head, body)) = read_request(&mut stream)? else {
@@ -151,7 +163,7 @@ fn handle(state: Arc<AppState>, mut stream: TcpStream, port: u16) -> std::io::Re
         let _ = reason;
         return Ok(());
     }
-    if path.starts_with("/api/") && h.token != state.token {
+    if path.starts_with("/api/") && !token_ok(&h.token, &state.token, &state.agent_token) {
         let b = r#"{"ok":false,"message":"缺少或错误的接口令牌"}"#;
         let _ = write_response(&mut stream, 403, "application/json; charset=utf-8", b);
         return Ok(());
@@ -194,12 +206,55 @@ fn clear_all_data(state: &Arc<AppState>, also_login: bool) {
         *lock(&state.logged_in) = None; lock(&state.self_sec_uid).clear();
     }
     state.update_cfg(|cfg| {
-        cfg.stale_days = 60; cfg.apply_speed(Speed::Standard);
-    }); state.log(if also_login {
+        cfg.stale_days = 60; cfg.apply_speed(Speed::Standard); cfg.risk_every = 0;
+    });
+    // app-settings.json 已被删除，把重置后的默认设置写回磁盘，避免磁盘/内存不一致
+    state.save_settings();
+    state.log(if also_login {
         "已从零开始：账号数据、报告、列表缓存、登录状态全部清除，请重新登录抖音"
     } else {
         "已从零开始：账号数据、报告、列表缓存全部清除（登录状态保留）"
     }, "warn");
+}
+/// 供 AI Agent / 脚本读取的接口说明（不含令牌本身；令牌见数据目录 agent_token.txt）
+fn agent_help(state: &Arc<AppState>) -> Value {
+    let cfg = state.cfg();
+    json!({
+        "ok": true,
+        "name": "douyin-follow-cleaner",
+        "version": env!("CARGO_PKG_VERSION"),
+        "outDir": cfg.out_dir.to_string_lossy(),
+        "tokenFile": cfg.out_dir.join("agent_token.txt").to_string_lossy(),
+        "auth": "请求头 X-Token: <token> 或 Authorization: Bearer <token>；token 从 tokenFile 读取",
+        "notes": [
+            "只监听 127.0.0.1；Host 必须是 127.0.0.1:<实际端口> 或 localhost:<实际端口>（端口被占用时会自动往后找，启动日志会打印实际地址）",
+            "所有 /api/* 都需要令牌；GET /api/state 每 1.5 秒轮询即可获取进度与日志（日志用 since 增量拉取）",
+            "登录、扫描、取关、录制同一时间只能进行一个；扫描/取关是异步任务，接口立即返回，用 GET /api/state 查询进度",
+            "取关属于不可逆操作，请先用 1 个账号验证"
+        ],
+        "endpoints": [
+            {"method":"GET","path":"/api/agent/help","desc":"本接口说明"},
+            {"method":"GET","path":"/api/state?since=<logSeq>","desc":"完整状态快照：登录状态、扫描进度、汇总统计、设置、增量日志、取关进度与队列剩余、通知"},
+            {"method":"GET","path":"/api/settings","desc":"读取当前设置"},
+            {"method":"POST","path":"/api/settings","body":{"staleDays":"1~3650","speed":"conservative|standard|fast"},"desc":"修改设置并立即保存（界面已改为改动即保存）"},
+            {"method":"POST","path":"/api/login","desc":"打开扫码登录窗口（需人工扫码，1200 秒超时）"},
+            {"method":"POST","path":"/api/scan/start","desc":"开始扫描关注列表并检查账号（异步）"},
+            {"method":"POST","path":"/api/scan/pause","desc":"暂停扫描"},
+            {"method":"POST","path":"/api/scan/resume","desc":"继续扫描"},
+            {"method":"POST","path":"/api/scan/stop","desc":"停止扫描（等线程收尾后复位状态）"},
+            {"method":"GET","path":"/api/results?type=stale|active|error|pending|unfollowed|all&q=<kw>","desc":"查询账号列表（最多 1000 条）"},
+            {"method":"GET","path":"/api/homepages?type=...&q=<kw>","desc":"获取账号主页 URL 列表"},
+            {"method":"GET","path":"/api/export?type=...","desc":"导出 CSV 到数据目录并打开所在文件夹"},
+            {"method":"GET","path":"/api/open-report","desc":"用默认程序打开 report.html"},
+            {"method":"POST","path":"/api/lock","body":{"secUid":"...","locked":true},"desc":"锁定/解锁账号（锁定后不会被取关）"},
+            {"method":"POST","path":"/api/unfollow/capture","body":{"secUid":"<示例账号>"},"desc":"录制取关请求（需在弹出的浏览器里手动取消关注一次）"},
+            {"method":"POST","path":"/api/unfollow/start","body":{"targets":[{"uid":"...","secUid":"..."}]},"desc":"开始取关指定账号（异步）；传 {\"resume\":true} 继续剩余队列"},
+            {"method":"POST","path":"/api/unfollow/stop","desc":"停止取关（当前账号处理完后停止，剩余队列保留）"},
+            {"method":"POST","path":"/api/data/clear","body":{"alsoLogin":false},"desc":"清空所有数据（含模板、报告、缓存、设置）；alsoLogin=true 同时清登录状态"},
+            {"method":"POST","path":"/api/verify/done","desc":"通知程序已手动完成滑块/安全验证"},
+            {"method":"POST","path":"/api/notices/ack","body":{"id":1},"desc":"确认通知"}
+        ]
+    })
 }
 fn route(state: &Arc<AppState>, req: &Request) -> Reply {
     {
@@ -215,6 +270,8 @@ fn route(state: &Arc<AppState>, req: &Request) -> Reply {
                 .unwrap_or_else(|_| "<h1>报告尚未生成</h1>".into()),
         ),
         ("GET", "/api/state") => Reply::Json(state.snapshot(q(req, "since").parse::<i64>().unwrap_or(0))),
+        ("GET", "/api/agent/help") | ("GET", "/api/agent") => Reply::Json(agent_help(state)),
+        ("GET", "/api/settings") => Reply::Json(json!({ "ok": true, "settings": state.settings() })),
         ("POST", "/api/login") => {
             if state.running.load(Ordering::SeqCst) {
                 return Reply::Json(json!({ "ok": false, "message": "扫描进行中，请先停止扫描再登录" }));
@@ -462,11 +519,41 @@ fn send_html(stream: &mut TcpStream, html: &str) {
 }
 #[cfg(test)]
 mod tests {
-    use super::{check_guard, clear_all_data};
+    use super::*;
     use crate::app::state::AppState;
     use crate::base::config::Config;
     use crate::infra::db::Db;
     use std::sync::Arc;
+    #[test]
+    fn agent_token_accepts_ui_or_agent_only() {
+        assert!(token_ok("ui-token", "ui-token", "agent-token"));
+        assert!(token_ok(" agent-token ", "ui-token", "agent-token"));
+        assert!(!token_ok("", "ui-token", "agent-token"));
+        assert!(!token_ok("wrong", "ui-token", "agent-token"));
+    }
+    #[test]
+    fn agent_help_and_settings_routes() {
+        let dir = std::env::temp_dir().join(format!("dyc_agent_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default(); cfg.out_dir = dir.clone();
+        let st = Arc::new(AppState::new(cfg, Db::open(dir.join("t.db").to_str().unwrap()).unwrap()));
+        assert!(dir.join("agent_token.txt").exists(), "应生成持久化 Agent 令牌文件");
+        let help = route(&st, &Request { method: "GET".into(), path: "/api/agent/help".into(), query: vec![], body: String::new() });
+        match help {
+            Reply::Json(v) => {
+                assert_eq!(v["ok"], true);
+                assert!(v["endpoints"].as_array().unwrap().len() >= 10);
+                assert!(v["tokenFile"].as_str().unwrap().ends_with("agent_token.txt"));
+            }
+            _ => panic!("agent help 应返回 JSON"),
+        }
+        let settings = route(&st, &Request { method: "GET".into(), path: "/api/settings".into(), query: vec![], body: String::new() });
+        match settings {
+            Reply::Json(v) => assert_eq!(v["settings"]["riskEvery"], 0),
+            _ => panic!("settings 应返回 JSON"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn guard_rejects_dns_rebinding_and_cross_origin() {
         assert!(check_guard("GET", "127.0.0.1:8799", None, 8799).is_ok());

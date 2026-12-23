@@ -52,6 +52,8 @@ pub struct AppState {
     pub notice_seq: AtomicI64,
     pub notice_floor: AtomicI64,
     pub token: String,
+    /// 持久化在数据目录 agent_token.txt 的令牌，供外部 AI Agent / 脚本调用本地接口（不随重启变化）
+    pub agent_token: String,
     pub boot_id: String,
     pub logged_in: Mutex<Option<bool>>,
     pub self_sec_uid: Mutex<String>,
@@ -91,6 +93,7 @@ fn kind_filter(kind: &str, now: i64, sd: i64) -> (String, Vec<Value>) {
 }
 impl AppState {
     pub fn new(cfg: Config, db: Db) -> Self {
+        let agent_token = load_or_create_agent_token(&cfg.out_dir);
         AppState {
             settings_path: cfg.out_dir.join("app-settings.json"),
             log_path: cfg.out_dir.join("app.log"),
@@ -102,7 +105,7 @@ impl AppState {
             locked: Mutex::new(HashSet::new()),
             unfollow: Mutex::new(UnfollowProgress::idle()), unfollow_stop: AtomicBool::new(false), verify_done: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()), notice_seq: AtomicI64::new(0), notice_floor: AtomicI64::new(0),
-            token: random_token_hex(16), boot_id: random_token_hex(4),
+            token: random_token_hex(16), agent_token, boot_id: random_token_hex(4),
             tpl: RwLock::new(None), uf_queue: Mutex::new(Vec::new()), summary_cache: Mutex::new(None),
         }
     }
@@ -241,6 +244,7 @@ impl AppState {
         let cfg = self.cfg(); json!({
             "staleDays": cfg.stale_days,
             "speed": speed_key(cfg.speed),
+            "riskEvery": cfg.risk_every,
             "speedOptions": [
                 {"key": "conservative", "label": "保守（最慢，最安全）"},
                 {"key": "standard", "label": "标准（推荐）"},
@@ -250,7 +254,7 @@ impl AppState {
         })
     }
     pub fn save_settings(&self) {
-        let cfg = self.cfg(); let v = json!({ "staleDays": cfg.stale_days, "speed": speed_key(cfg.speed) });
+        let cfg = self.cfg(); let v = json!({ "staleDays": cfg.stale_days, "speed": speed_key(cfg.speed), "riskEvery": cfg.risk_every });
         let _ = write_atomic(&self.settings_path, &serde_json::to_string_pretty(&v).unwrap_or_default());
     }
     pub fn load_settings(&self) {
@@ -260,6 +264,7 @@ impl AppState {
                 cfg.stale_days = n.clamp(crate::base::config::MIN_STALE_DAYS, crate::base::config::MAX_STALE_DAYS);
             }
             if let Some(s) = v.get("speed").and_then(Value::as_str) { cfg.apply_speed(Speed::parse(s)); }
+            if let Some(n) = v.get("riskEvery").and_then(Value::as_i64) { cfg.risk_every = n.clamp(0, 1_000_000) as u32; }
         });
     }
     /// 状态快照；since_log 之后的新日志才会返回（增量拉取，避免每 1.5 秒全量传 400 条日志）
@@ -300,6 +305,17 @@ impl AppState {
 }
 fn speed_key(s: Speed) -> &'static str {
     match s { Speed::Conservative => "conservative", Speed::Standard => "standard", Speed::Fast => "fast" }
+}
+/// 读取或生成持久化的 Agent 令牌（数据目录 agent_token.txt）
+fn load_or_create_agent_token(out_dir: &std::path::Path) -> String {
+    let p = out_dir.join("agent_token.txt");
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        let t = t.trim().to_string();
+        if t.len() >= 16 && t.chars().all(|c| c.is_ascii_hexdigit()) { return t; }
+    }
+    let t = random_token_hex(24);
+    let _ = write_atomic(&p, &t);
+    t
 }
 #[cfg(test)]
 mod tests {

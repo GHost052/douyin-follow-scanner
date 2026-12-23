@@ -288,6 +288,16 @@ fn fetch_following_list(state: &Arc<AppState>, session: &mut Session) -> Result<
     Ok(ListFetch { accounts, complete: done, full_read: true })
 }
 
+/// 风控学习：上次休息后被风控的账号数按 500 向下取整（最小 500），用于提前下一次主动休息
+pub fn learn_rest_every(since_rest: u32) -> u32 { ((since_rest / 500) * 500).max(500) }
+/// 已学习到风控间隔时取「学习值」与速度档最小间隔中更小的那个；未学习返回 0（按档位随机）
+pub fn effective_rest_every(risk_every: u32, rest_min: u32) -> u32 {
+    if risk_every > 0 { risk_every.min(rest_min) } else { 0 }
+}
+fn next_rest_every(cfg: &crate::base::config::Config) -> u32 {
+    let eff = effective_rest_every(cfg.risk_every, cfg.rest_min);
+    if eff > 0 { eff } else { rnd_u32(cfg.rest_min, cfg.rest_max) }
+}
 /// 批量标记 / 清除已取关：单个事务，出错回滚，避免半提交
 fn bulk_unfollowed(db: &crate::infra::db::Db, secs: &[String], ts: Option<i64>) -> Result<(), String> {
     if secs.is_empty() { return Ok(()); }
@@ -360,7 +370,7 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
             state.log(&format!("其中 {} 个重新出现在列表里，已清除「已取关」标记", back.len()), "");
         }
     }
-    let cfg = state.cfg(); let stale_sec = cfg.stale_days * 86400; let recheck_sec = cfg.recheck_hours.max(1) as i64 * 3600; let now = now_sec();
+    let mut cfg = state.cfg(); let stale_sec = cfg.stale_days * 86400; let recheck_sec = cfg.recheck_hours.max(1) as i64 * 3600; let now = now_sec();
     let queue: Vec<Vec<Value>> = {
         let db = lock(&state.db); db.query(
             "SELECT sec_uid, uid, nickname, home_url, avatar, aweme_count FROM accounts \
@@ -373,10 +383,17 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
         queue.len(), db_total - queue.len() as i64, cfg.stale_days, cfg.recheck_hours), "");
     state.update(|p| {
         p.phase = format!("检查最新更新时间（阈值 {} 天）", cfg.stale_days); p.total = queue.len() as i64; p.checked = 0; p.stale = 0; p.active = 0; p.error = 0;
-    }); let mut batch_left = rnd_u32(cfg.batch_min, cfg.batch_max); let mut rest_left = rnd_u32(cfg.rest_min, cfg.rest_max); let mut rest_no = 0;
+    }); let mut batch_left = rnd_u32(cfg.batch_min, cfg.batch_max); let mut rest_left = next_rest_every(&cfg); let mut rest_no = 0;
+    let mut since_rest: u32 = 0;
     if cfg.long_rest {
-        state.log(&format!("预防性休息：每 {}-{} 个账号，主动暂停 {}-{} 分钟",
-            cfg.rest_min, cfg.rest_max, cfg.rest_minutes_min, cfg.rest_minutes_max), "");
+        let eff = effective_rest_every(cfg.risk_every, cfg.rest_min);
+        if eff > 0 {
+            state.log(&format!("预防性休息：已按历史风控收紧为每 {} 个账号，主动暂停 {}-{} 分钟（提前休息）",
+                eff, cfg.rest_minutes_min, cfg.rest_minutes_max), "warn");
+        } else {
+            state.log(&format!("预防性休息：每 {}-{} 个账号，主动暂停 {}-{} 分钟",
+                cfg.rest_min, cfg.rest_max, cfg.rest_minutes_min, cfg.rest_minutes_max), "");
+        }
     }
     let t0 = Instant::now(); let (mut i, mut s_stale, mut s_active, mut s_err) = (0i64, 0i64, 0i64, 0i64);
     for row in &queue {
@@ -386,6 +403,17 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
         let mut res = session.fetch_latest(&sec); let mut block_retry = 0;
         while res.blocked {
             block_retry += 1;
+            if block_retry == 1 {
+                // 风控学习：按「上次主动休息后已检查多少个账号」向下取整到 500 的倍数，并提前下一次主动休息
+                let learned = learn_rest_every(since_rest.max(1));
+                if learned != cfg.risk_every {
+                    cfg.risk_every = learned;
+                    state.update_cfg(|c| c.risk_every = learned);
+                    state.save_settings();
+                    state.log(&format!("触发风控：距上次休息约 {} 个账号，已将主动休息间隔收紧为每 {} 个账号（提前休息）", since_rest, learned), "warn");
+                }
+                rest_left = learned.saturating_sub(since_rest).max(1);
+            }
             if block_retry > cfg.retry_max {
                 let m = format!("触发风控且重试已满 {} 次，本轮已停止（进度已保存，可稍后继续）", cfg.retry_max); state.log(&m, "err"); state.notify("err", &m);
                 state.update(|p| { p.status = "error".into(); p.wait_text.clear(); }); state.stopped.store(true, Ordering::SeqCst); break;
@@ -433,9 +461,10 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
             if !wait_secs(&state, rnd_u32(cfg.batch_pause_min, cfg.batch_pause_max) as u64, None) { break; }
         } else { thread::sleep(Duration::from_millis(rnd_u32(cfg.delay_min as u32, cfg.delay_max as u32) as u64)); }
         if cfg.long_rest {
+            since_rest += 1;
             rest_left = rest_left.saturating_sub(1);
             if rest_left == 0 {
-                rest_no += 1; let wait_min = rnd_u32(cfg.rest_minutes_min, cfg.rest_minutes_max); rest_left = rnd_u32(cfg.rest_min, cfg.rest_max);
+                rest_no += 1; let wait_min = rnd_u32(cfg.rest_minutes_min, cfg.rest_minutes_max); rest_left = next_rest_every(&cfg); since_rest = 0;
                 state.log(&format!("预防性休息（第 {rest_no} 次）：主动暂停 {wait_min} 分钟，避免触发风控"), "warn"); state.update(|p| p.status = "waiting".into());
                 let ok = wait_secs(&state, wait_min as u64 * 60, Some(&|s| {
                     format!("预防性休息（第 {rest_no} 次）｜{} 后自动继续｜已检查 {i} 个", fmt_duration(s))
@@ -452,6 +481,19 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
 mod tests {
     use super::*;
     use crate::infra::db::Db;
+    #[test]
+    fn learned_rest_interval_floors_to_500() {
+        assert_eq!(learn_rest_every(1370), 1000);
+        assert_eq!(learn_rest_every(1500), 1500);
+        assert_eq!(learn_rest_every(2400), 2000);
+        assert_eq!(learn_rest_every(500), 500);
+        assert_eq!(learn_rest_every(499), 500);
+        assert_eq!(learn_rest_every(0), 500);
+        // 已学习间隔与速度档最小间隔取更小值；未学习为 0（按档位随机）
+        assert_eq!(effective_rest_every(1000, 600), 600);
+        assert_eq!(effective_rest_every(500, 600), 500);
+        assert_eq!(effective_rest_every(0, 600), 0);
+    }
     #[test]
     fn bulk_mark_and_clear_across_batches() {
         let dir = std::env::temp_dir().join("dyc_test_bulk_mark"); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();

@@ -46,6 +46,8 @@ pub struct Config {
     pub rest_minutes_max: u32,
     pub delay_min: u64,
     pub delay_max: u64,
+    /// 风控学习得到的主动休息间隔（0 表示尚未触发过风控，按速度档的 rest_min~rest_max 随机）
+    pub risk_every: u32,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -65,6 +67,7 @@ impl Default for Config {
             rest_min: 600, rest_max: 900,
             rest_minutes_min: 15, rest_minutes_max: 25,
             delay_min: 900, delay_max: 1500,
+            risk_every: 0,
         }
     }
 }
@@ -103,6 +106,7 @@ impl Config {
         if let Some(n) = v.get("port").and_then(Value::as_i64) { self.port = clamp_port(n); }
         if let Some(s) = v.get("speed").and_then(Value::as_str) { self.speed = Speed::parse(s); }
         if let Some(n) = v.get("recheckHours").and_then(Value::as_i64) { self.recheck_hours = n.clamp(1, MAX_RECHECK_HOURS as i64) as u32; }
+        if let Some(n) = v.get("riskEvery").and_then(Value::as_i64) { self.risk_every = n.clamp(0, 1_000_000) as u32; }
         if let Some(b) = v.get("browser") {
             if let Some(s) = b.get("channel").and_then(Value::as_str) { self.channel = s.to_string(); }
             if let Some(h) = b.get("headless").and_then(Value::as_bool) { self.headless = h; }

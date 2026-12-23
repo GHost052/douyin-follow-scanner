@@ -151,6 +151,7 @@ cargo build --release
 | 快速 | 每 80~150 个停 2~5 秒 | 每 1200~1800 个停 10~20 分钟 | 300~600ms | **高** |
 
 > 实测抖音大约每 1000~1500 次请求会触发一次接口级风控。命中后程序会重试 **3 次、每次等 30 分钟**，仍失败才停止本轮（进度已保存，可稍后继续）。
+> **风控自适应休息**：未触发过风控时按档位的「预防性休息」间隔（每 N 个账号）主动休息；一旦触发过风控，程序会记录「上次主动休息后隔了多少个账号被风控」，向下取整到 500 的倍数（500 / 1000 / 1500 …，最小 500），把之后的主动休息间隔收紧到该值（与速度档最小间隔取更小值）并提前休息，同时把学到的间隔持久化到 `app-settings.json` 的 `riskEvery`，下次启动仍然生效。例如上次休息后约 1370 个账号被风控 → 以后每 1000 个账号就主动休息一次。
 > 关注列表改为**滚动关注页、由页面自己发带 `a_bogus` 签名的请求**，程序拦截每一页请求并按 **6.5~9.5 秒/页**放行；断点续拉时，前面的分页用本地缓存直接回给页面（不消耗抖音额度），页面直接跳到上次进度。被限流固定等 **30 分钟**重试，最多 3 次；仍失败就停止并保留断点（12 小时内再点扫描会从中断处继续）。出现滑块/安全验证时会弹出提示，并打开可见浏览器窗口让你手动完成验证。
 > 全量扫描 9000+ 账号预计需要数小时，可以挂着过夜跑。
 
@@ -170,6 +171,8 @@ cargo build --release
 | `following_all.json` / `following_meta.json` | 关注列表缓存与断点续传元数据 |
 | `profile/` | 浏览器登录态（**含隐私，切勿外传**） |
 | `unfollow_template.json` | 录制的取关请求（**含会话指纹参数，切勿外传**） |
+| `agent_token.txt` | AI Agent / 脚本调用本地接口的令牌（跨重启固定，**切勿外传**） |
+| `locked.json` / `unfollow_queue.json` | 锁定账号列表 / 取关剩余队列（重启后可继续） |
 
 数据库表结构：
 
@@ -214,9 +217,45 @@ douyin-follow-cleaner.exe --out=D:\data   # 指定数据目录
 
 ---
 
+## AI Agent 接口
+
+程序启动后在本机 `127.0.0.1:<端口>` 提供 HTTP 接口，AI Agent / 脚本可以直接操作整个软件（与界面用的是同一套接口）。
+
+**鉴权**：每次启动随机生成的界面令牌只嵌在页面里，不适合脚本；另外会在数据目录生成一个**跨重启固定**的 Agent 令牌文件 `data/agent_token.txt`（首次启动自动创建）。请求时带任一令牌即可：
+
+```bash
+TOKEN=$(cat data/agent_token.txt)
+curl -s http://127.0.0.1:8799/api/agent/help -H "Authorization: Bearer $TOKEN"
+```
+
+也支持 `X-Token: <token>` 请求头。`Host` 必须是 `127.0.0.1:<端口>` 或 `localhost:<端口>`（端口被占用时会自动往后找，实际端口看界面地址栏或 `app.log`）。
+
+**接口清单**：`GET /api/agent/help` 返回机器可读的完整端点列表（含参数说明）。常用：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/agent/help` | 接口说明（端点、鉴权方式、数据目录） |
+| GET | `/api/state?since=<logSeq>` | 完整状态快照：登录、扫描进度、汇总统计、设置、增量日志、取关进度与队列剩余 |
+| GET | `/api/settings` / POST `/api/settings` | 读取 / 修改设置（`staleDays`、`speed`），修改即保存 |
+| POST | `/api/login` | 打开扫码登录窗口（需人工扫码） |
+| POST | `/api/scan/start` / `pause` / `resume` / `stop` | 扫描控制（异步任务，用 `/api/state` 查进度） |
+| GET | `/api/results?type=...&q=...` | 查询账号列表（`stale/active/error/pending/unfollowed/all`） |
+| GET | `/api/homepages?type=...&q=...` | 获取账号主页 URL 列表 |
+| GET | `/api/export?type=...` | 导出 CSV |
+| POST | `/api/lock` | 锁定/解锁账号（锁定后不会被取关） |
+| POST | `/api/unfollow/capture` | 录制取关请求（需在弹出的浏览器里手动取消关注一次） |
+| POST | `/api/unfollow/start` / `stop` | 取关指定账号（`targets`）或 `{"resume":true}` 继续剩余队列 |
+| POST | `/api/data/clear` | 清空所有数据（`alsoLogin:true` 同时清登录态） |
+
+> 取关属于不可逆操作。Agent 自动取关前请先用 1 个账号验证模板有效。
+
+---
+
 ## 配置
 
 复制 `config.example.json` 为 `config.json`，放在 exe 同级目录即可覆盖默认值。所有字段都有默认值，可以只写需要改的部分。
+
+> 界面「设置」页已改为**改动即保存**（无「保存设置」按钮），设置同时写入 `data/app-settings.json`，下次启动自动恢复。
 
 常用项：
 
@@ -327,7 +366,7 @@ douyin-follow-cleaner/
 
 ### 安全与稳定性约束（已内置）
 
-- **本地接口来源校验**：`Host` 必须是 `127.0.0.1:<端口>` 或 `localhost:<端口>`，非 GET 请求若带 `Origin` 必须是本页面自身，防 DNS Rebinding / 跨站调用；`/api/*` 另需启动时生成的随机令牌（系统 CSPRNG）。响应带 `CSP`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
+- **本地接口来源校验**：`Host` 必须是 `127.0.0.1:<端口>` 或 `localhost:<端口>`，非 GET 请求若带 `Origin` 必须是本页面自身，防 DNS Rebinding / 跨站调用；`/api/*` 另需令牌（界面令牌每次启动随机，Agent 令牌保存在 `data/agent_token.txt` 跨重启固定，系统 CSPRNG 生成），支持 `X-Token` 或 `Authorization: Bearer`。响应带 `CSP`、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 - **导出 CSV 防公式注入**：以 `= + - @` 等开头的单元格前加 `'`，再按 CSV 规则加引号。
 - **取关目标校验**：缺 `secUid`（或模板按 `user_id` 时缺 `uid`）的目标直接拒绝，避免把录制时的示例账号原样发出去。
 - **任务互斥**：登录 / 扫描 / 取关 / 录制同一时间只允许一个；点「停止」只等线程真正退出再复位状态，不会出现两个扫描抢同一个浏览器。
