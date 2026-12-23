@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use crate::base::config::{Config, Speed};
 use crate::base::util::{local_hhmmss, lock, now_sec, random_token_hex, rlock, write_atomic, wlock};
@@ -57,6 +58,7 @@ pub struct AppState {
     pub locked: Mutex<HashSet<String>>,
     tpl: RwLock<Option<UnfollowTemplate>>,
     uf_queue: Mutex<Vec<(String, String)>>,
+    summary_cache: Mutex<Option<(Instant, Value)>>,
     pub settings_path: PathBuf,
     pub log_path: PathBuf,
 }
@@ -101,7 +103,7 @@ impl AppState {
             unfollow: Mutex::new(UnfollowProgress::idle()), unfollow_stop: AtomicBool::new(false), verify_done: AtomicBool::new(false),
             notices: Mutex::new(Vec::new()), notice_seq: AtomicI64::new(0), notice_floor: AtomicI64::new(0),
             token: random_token_hex(16), boot_id: random_token_hex(4),
-            tpl: RwLock::new(None), uf_queue: Mutex::new(Vec::new()),
+            tpl: RwLock::new(None), uf_queue: Mutex::new(Vec::new()), summary_cache: Mutex::new(None),
         }
     }
     // ---------- 取关模板缓存（避免每次轮询都读文件） ----------
@@ -143,15 +145,16 @@ impl AppState {
     pub fn uf_queue_len(&self) -> i64 { lock(&self.uf_queue).len() as i64 }
     pub fn uf_queue_snapshot(&self) -> Vec<(String, String)> { lock(&self.uf_queue).clone() }
     pub fn uf_queue_replace(&self, q: Vec<(String, String)>) {
-        let list = q.clone(); *lock(&self.uf_queue) = q; self.save_uf_queue(&list);
+        let mut g = lock(&self.uf_queue); *g = q; self.save_uf_queue(&g);
     }
     pub fn uf_queue_pop(&self) -> Option<(String, String)> {
+        // 持锁写盘：否则与 replace/clear 重叠时，旧的 rest 可能覆盖较新的队列文件
         let mut q = lock(&self.uf_queue); if q.is_empty() { return None; }
-        let item = q.remove(0); let rest = q.clone(); drop(q);
-        if rest.is_empty() { let _ = std::fs::remove_file(self.uf_queue_path()); } else { self.save_uf_queue(&rest); }
+        let item = q.remove(0);
+        if q.is_empty() { let _ = std::fs::remove_file(self.uf_queue_path()); } else { self.save_uf_queue(&q); }
         Some(item)
     }
-    pub fn uf_queue_clear(&self) { lock(&self.uf_queue).clear(); let _ = std::fs::remove_file(self.uf_queue_path()); }
+    pub fn uf_queue_clear(&self) { let mut q = lock(&self.uf_queue); q.clear(); let _ = std::fs::remove_file(self.uf_queue_path()); }
     // ---------- 通知 ----------
     pub fn notify(&self, level: &str, msg: &str) {
         let id = self.notice_seq.fetch_add(1, Ordering::SeqCst) + 1; let mut v = lock(&self.notices);
@@ -184,7 +187,13 @@ impl AppState {
         let (now, sd) = (now_sec(), self.cfg().stale_days); let locked = lock(&self.locked);
         rows.iter().map(|r| row_json(r, now, sd, &locked)).collect()
     }
+    /// 汇总统计有 1 秒节流缓存：前端每 1.5 秒轮询一次，避免每次都对 accounts 全表 SUM
+    pub fn invalidate_summary(&self) { *lock(&self.summary_cache) = None; }
     pub fn summary(&self) -> Value {
+        const SUMMARY_TTL: Duration = Duration::from_millis(1000);
+        if let Some((at, v)) = lock(&self.summary_cache).as_ref() {
+            if at.elapsed() < SUMMARY_TTL { return v.clone(); }
+        }
         let now = now_sec(); let sd = self.cfg().stale_days;
         let sql = format!(
             "SELECT SUM(CASE WHEN unfollowed_at IS NULL THEN 1 ELSE 0 END), \
@@ -195,11 +204,13 @@ impl AppState {
                     SUM(CASE WHEN {P_UNFOLLOWED} THEN 1 ELSE 0 END) FROM accounts");
         let vals = { let db = lock(&self.db); db.query_int_row(&sql, &[json!(now), json!(sd), json!(now), json!(sd)]).unwrap_or_default() };
         let n = |i: usize| vals.get(i).copied().unwrap_or(0);
-        json!({
+        let v = json!({
             "total": n(0), "stale": n(1), "active": n(2), "error": n(3),
             "pending": n(4), "unfollowed": n(5),
             "lastScanAt": lock(&self.progress).started_at,
-        })
+        });
+        *lock(&self.summary_cache) = Some((Instant::now(), v.clone()));
+        v
     }
     pub fn query_rows(&self, kind: &str, kw: &str, limit: usize) -> (usize, Vec<Value>) {
         let now = now_sec(); let sd = self.cfg().stale_days; let (cond, mut params) = kind_filter(kind, now, sd); let kw = kw.trim();
@@ -332,6 +343,17 @@ mod tests {
         let v3 = st.snapshot(seq);
         let logs = v3["log"].as_array().unwrap();
         assert_eq!(logs.len(), 1); assert_eq!(logs[0]["msg"], "c");
+        drop(st); let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn summary_is_cached_until_invalidated() {
+        let (st, dir) = tmp_state("sumcache");
+        assert_eq!(st.summary()["total"], 0);
+        { let db = lock(&st.db); db.execute("INSERT INTO accounts (sec_uid, nickname) VALUES (?,?)", &[json!("X"), json!("x")]).unwrap(); }
+        // 1 秒内再次调用命中缓存，不重跑 SQL
+        assert_eq!(st.summary()["total"], 0);
+        st.invalidate_summary();
+        assert_eq!(st.summary()["total"], 1);
         drop(st); let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

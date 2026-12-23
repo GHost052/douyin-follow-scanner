@@ -16,10 +16,17 @@ pub struct UnfollowTemplate {
     pub captured_at: i64,
 }
 pub fn template_path(out_dir: &std::path::Path) -> std::path::PathBuf { out_dir.join("unfollow_template.json") }
+/// 模板 URL 归属校验：只接受抖音域名下的取关提交接口，防止本机模板被改写后把带 cookie 的请求发往外部站点
+pub fn is_allowed_template_url(url: &str) -> bool {
+    url.starts_with("https://www.douyin.com/") && url.contains(FOLLOW_COMMIT_HINT)
+}
 pub fn load_template(out_dir: &std::path::Path) -> Option<UnfollowTemplate> {
-    let text = std::fs::read_to_string(template_path(out_dir)).ok()?; let v: Value = serde_json::from_str(&text).ok()?; Some(UnfollowTemplate {
+    let text = std::fs::read_to_string(template_path(out_dir)).ok()?; let v: Value = serde_json::from_str(&text).ok()?;
+    let url = v.get("url").and_then(Value::as_str)?.to_string();
+    if !is_allowed_template_url(&url) { return None; }
+    Some(UnfollowTemplate {
         method: v.get("method").and_then(Value::as_str).unwrap_or("GET").to_string(),
-        url: v.get("url").and_then(Value::as_str)?.to_string(),
+        url,
         post_data: v.get("postData").and_then(Value::as_str).unwrap_or("").to_string(),
         captured_at: v.get("capturedAt").and_then(Value::as_i64).unwrap_or(0),
     })
@@ -32,7 +39,7 @@ pub fn capture_unfollow<F: Fn(&str, &str)>(cfg: &Config, sample_sec: &str, log: 
     let profile = cfg.out_dir.join("profile").to_string_lossy().to_string(); let mut browser = Browser::launch(&cfg.channel, None, false, &profile)?;
     let page = browser.new_page()?; let captured: Arc<Mutex<Option<(String, String, String)>>> = Arc::new(Mutex::new(None)); {
         let cap = Arc::clone(&captured); browser.watch_requests_full(&page, move |method, url, post| {
-            if url.contains(FOLLOW_COMMIT_HINT) {
+            if is_allowed_template_url(&url) {
                 let mut c = lock(&cap);
                 if c.is_none() { *c = Some((method, url, post)); }
             }
@@ -93,6 +100,7 @@ pub fn validate_target(tpl: &UnfollowTemplate, uid: &str, sec_uid: &str) -> Resu
 }
 pub fn do_unfollow(page: &Page, tpl: &UnfollowTemplate, uid: &str, sec_uid: &str) -> Result<Value, String> {
     validate_target(tpl, uid, sec_uid)?;
+    if !is_allowed_template_url(&tpl.url) { return Err("模板地址不是抖音取关接口，已拒绝执行（请重新录制）".into()); }
     let url = replace_ids(&tpl.url, uid, sec_uid); let body = if tpl.post_data.is_empty() { String::new() } else { replace_ids(&tpl.post_data, uid, sec_uid) };
     let init = if body.is_empty() {
         format!("{{ method: {}, credentials: 'include' }}", js_str(&tpl.method))
@@ -128,6 +136,21 @@ mod tests {
     fn summary_reflects_captured_request() {
         let tpl = UnfollowTemplate { method: "POST".into(), url: SAMPLE_URL.into(), post_data: SAMPLE_BODY.into(), captured_at: 0 }; let s = template_summary(&tpl);
         assert_eq!(s["method"], "POST"); assert_eq!(s["type"], "0"); assert_eq!(s["byUserId"], true); assert_eq!(s["bySecUid"], false);
+    }
+    #[test]
+    fn load_template_rejects_foreign_url() {
+        let dir = std::env::temp_dir().join(format!("dyc_tpl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        // 外部站点的 URL：即使含 /commit/follow/ 也必须拒绝
+        for bad in ["https://evil.example/commit/follow/user/", "http://www.douyin.com/aweme/v1/web/commit/follow/user/", "https://www.douyin.com/aweme/v1/web/other/"] {
+            std::fs::write(template_path(&dir), json!({ "method": "POST", "url": bad, "postData": SAMPLE_BODY }).to_string()).unwrap();
+            assert!(load_template(&dir).is_none(), "应拒绝: {bad}");
+        }
+        // 合法模板可正常加载
+        std::fs::write(template_path(&dir), json!({ "method": "POST", "url": SAMPLE_URL, "postData": SAMPLE_BODY }).to_string()).unwrap();
+        let tpl = load_template(&dir).expect("合法模板应能加载");
+        assert_eq!(tpl.method, "POST"); assert_eq!(tpl.url, SAMPLE_URL);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn validate_target_rejects_missing_ids() {

@@ -1,7 +1,7 @@
 //! 本地 HTTP 服务：只负责「HTTP 解析 → 来源/令牌校验 → 路由 → 响应」，业务逻辑在 app 层各模块。
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -76,12 +76,23 @@ pub fn start(state: Arc<AppState>) -> u16 {
     }
     let _ = app_html(&state.token); state.log(&format!("界面服务已启动：http://127.0.0.1:{port}/"), ""); thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            if CONNS.fetch_add(1, Ordering::SeqCst) >= MAX_CONNS {
+                CONNS.fetch_sub(1, Ordering::SeqCst);
+                drop(stream);
+                continue;
+            }
             let st = Arc::clone(&state); thread::spawn(move || {
+                let _g = ConnGuard;
                 let _ = handle(st, stream, port);
             });
         }
     }); port
 }
+/// 并发连接上限：每个 TCP 连接一个线程，防止本机恶意/异常客户端无限开连接耗尽线程
+const MAX_CONNS: usize = 64;
+static CONNS: AtomicUsize = AtomicUsize::new(0);
+struct ConnGuard;
+impl Drop for ConnGuard { fn drop(&mut self) { CONNS.fetch_sub(1, Ordering::SeqCst); } }
 struct Request {
     method: String,
     path: String,
@@ -127,7 +138,7 @@ fn parse_headers(lines: &mut std::str::Split<'_, &str>) -> Headers {
     h
 }
 fn handle(state: Arc<AppState>, mut stream: TcpStream, port: u16) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?; let Some((head, body)) = read_request(&mut stream)? else {
+    stream.set_read_timeout(Some(Duration::from_secs(15)))?; stream.set_write_timeout(Some(Duration::from_secs(15)))?; let Some((head, body)) = read_request(&mut stream)? else {
         return Ok(());
     }; let mut lines = head.split("\r\n"); let mut parts = lines.next().unwrap_or("").split_whitespace(); let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/").to_string(); let (path, query) = match target.split_once('?') {
@@ -163,6 +174,32 @@ fn q(req: &Request, key: &str) -> String {
 }
 fn body_json(req: &Request) -> Value {
     serde_json::from_str(&req.body).unwrap_or(json!({}))
+}
+/// 清空所有数据；also_login 为 true 时同时清除登录状态（profile 目录）
+fn clear_all_data(state: &Arc<AppState>, also_login: bool) {
+    let out = state.cfg().out_dir.clone(); {
+        let db = lock(&state.db); let _ = db.exec("DELETE FROM accounts; DELETE FROM runs;"); let _ = db.exec("VACUUM;");
+    }
+    for f in ["following_all.json", "following_meta.json", "report.html", "stale_accounts.csv",
+        "stale_accounts.json", "error_accounts.csv", "all_accounts.csv", "app-settings.json", "app.log",
+        "unfollow_template.json", "browser.port"] { let _ = std::fs::remove_file(out.join(f)); }
+    state.clear_locked();
+    state.uf_queue_clear();
+    // 模板已从磁盘删除，必须同步清掉内存缓存，否则 unfollow_ready() 仍为 true
+    state.reload_template();
+    state.invalidate_summary();
+    if also_login { let _ = std::fs::remove_dir_all(out.join("profile")); }
+    state.update(|p| *p = ScanProgress::idle()); lock(&state.logs).clear();
+    if also_login {
+        *lock(&state.logged_in) = None; lock(&state.self_sec_uid).clear();
+    }
+    state.update_cfg(|cfg| {
+        cfg.stale_days = 60; cfg.apply_speed(Speed::Standard);
+    }); state.log(if also_login {
+        "已从零开始：账号数据、报告、列表缓存、登录状态全部清除，请重新登录抖音"
+    } else {
+        "已从零开始：账号数据、报告、列表缓存全部清除（登录状态保留）"
+    }, "warn");
 }
 fn route(state: &Arc<AppState>, req: &Request) -> Reply {
     {
@@ -302,25 +339,9 @@ fn route(state: &Arc<AppState>, req: &Request) -> Reply {
             if state.running.load(Ordering::SeqCst) || state.login_busy.load(Ordering::SeqCst) || state.unfollow_active() {
                 return Reply::Json(json!({ "ok": false, "message": "有任务正在进行，请先停止再清空" }));
             }
-            let also_login = body_json(req).get("alsoLogin").and_then(Value::as_bool).unwrap_or(false); let out = state.cfg().out_dir.clone(); {
-                let db = lock(&state.db); let _ = db.exec("DELETE FROM accounts; DELETE FROM runs;"); let _ = db.exec("VACUUM;");
-            }
-            for f in ["following_all.json", "following_meta.json", "report.html", "stale_accounts.csv",
-                "stale_accounts.json", "error_accounts.csv", "all_accounts.csv", "app-settings.json", "app.log"] { let _ = std::fs::remove_file(out.join(f)); }
-            state.clear_locked();
-            state.uf_queue_clear();
-            if also_login { let _ = std::fs::remove_dir_all(out.join("profile")); }
-            state.update(|p| *p = ScanProgress::idle()); lock(&state.logs).clear();
-            if also_login {
-                *lock(&state.logged_in) = None; lock(&state.self_sec_uid).clear();
-            }
-            state.update_cfg(|cfg| {
-                cfg.stale_days = 60; cfg.apply_speed(Speed::Standard);
-            }); state.log(if also_login {
-                "已从零开始：账号数据、报告、列表缓存、登录状态全部清除，请重新登录抖音"
-            } else {
-                "已从零开始：账号数据、报告、列表缓存全部清除（登录状态保留）"
-            }, "warn"); Reply::Json(json!({ "ok": true, "alsoLogin": also_login, "message": if also_login {
+            let also_login = body_json(req).get("alsoLogin").and_then(Value::as_bool).unwrap_or(false);
+            clear_all_data(state, also_login);
+            Reply::Json(json!({ "ok": true, "alsoLogin": also_login, "message": if also_login {
                 "已清空所有数据，并清除了登录状态。\n下次使用请重新点击「登录抖音」扫码。"
             } else {
                 "已清空所有数据，回到初始状态。\n（登录状态已保留，无需重新扫码）"
@@ -441,7 +462,11 @@ fn send_html(stream: &mut TcpStream, html: &str) {
 }
 #[cfg(test)]
 mod tests {
-    use super::check_guard;
+    use super::{check_guard, clear_all_data};
+    use crate::app::state::AppState;
+    use crate::base::config::Config;
+    use crate::infra::db::Db;
+    use std::sync::Arc;
     #[test]
     fn guard_rejects_dns_rebinding_and_cross_origin() {
         assert!(check_guard("GET", "127.0.0.1:8799", None, 8799).is_ok());
@@ -452,5 +477,22 @@ mod tests {
         assert!(check_guard("POST", "127.0.0.1:8799", Some("http://127.0.0.1:8799"), 8799).is_ok());
         assert!(check_guard("POST", "127.0.0.1:8799", Some("http://evil.example"), 8799).is_err());
         assert!(check_guard("POST", "127.0.0.1:8799", None, 8799).is_ok());
+    }
+    #[test]
+    fn clear_data_removes_template_and_cached_ready_flag() {
+        let dir = std::env::temp_dir().join(format!("dyc_clear_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = Config::default(); cfg.out_dir = dir.clone();
+        let st = Arc::new(AppState::new(cfg, Db::open(dir.join("t.db").to_str().unwrap()).unwrap()));
+        let tpl_path = dir.join("unfollow_template.json");
+        std::fs::write(&tpl_path, r#"{"method":"POST","url":"https://www.douyin.com/aweme/v1/web/commit/follow/user/?a=1","postData":"type=0&user_id=1"}"#).unwrap();
+        std::fs::write(dir.join("browser.port"), "9333").unwrap();
+        st.reload_template();
+        assert!(st.unfollow_ready());
+        clear_all_data(&st, true);
+        assert!(!tpl_path.exists());
+        assert!(!dir.join("browser.port").exists());
+        assert!(!st.unfollow_ready());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

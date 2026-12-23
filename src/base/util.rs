@@ -114,7 +114,7 @@ pub fn day_str(ts: i64) -> String {
 }
 /// 当前本地时间 HH:MM:SS
 pub fn local_hhmmss() -> String {
-    let s = (now_sec() + local_offset_secs()).div_euclid(1) % 86400;
+    let s = (now_sec() + local_offset_secs()).rem_euclid(86400);
     format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
@@ -149,10 +149,13 @@ pub fn url_encode(s: &str) -> String {
 /// 转成可嵌入 JS 代码的字符串字面量
 pub fn js_str(s: &str) -> String { serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()) }
 
-/// 原子写文件：先写同目录临时文件再改名，避免崩溃时留下半截文件
+/// 原子写文件：先写同目录临时文件再改名，避免崩溃时留下半截文件。
+/// 临时文件名带 pid + 进程内自增序号，同一文件被多线程并发写时不会共用同一个临时文件。
 pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, content)?;
+    static TMP_CTR: AtomicU64 = AtomicU64::new(0);
+    let n = TMP_CTR.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp{}_{}", std::process::id(), n));
+    if let Err(e) = std::fs::write(&tmp, content) { let _ = std::fs::remove_file(&tmp); return Err(e); }
     match std::fs::rename(&tmp, path) {
         Ok(_) => Ok(()),
         Err(e) => { let _ = std::fs::remove_file(&tmp); Err(e) }
@@ -173,9 +176,29 @@ mod tests {
     #[test]
     fn write_atomic_replaces_file() {
         let dir = std::env::temp_dir().join(format!("dyc_util_test_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir); let p = dir.join("x.json");
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("x.json");
         write_atomic(&p, "a").unwrap(); write_atomic(&p, "b").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "b");
+        // 多线程并发写同一文件：每次写入必须完整落盘（不出现半截/交错内容），且不残留临时文件
+        let mut hs = Vec::new();
+        for t in 0..8 {
+            let p = p.clone(); let dir2 = dir.clone();
+            hs.push(std::thread::spawn(move || {
+                for k in 0..40 {
+                    let body = format!("{}-{}-{}", "x".repeat(4096), t, k);
+                    write_atomic(&p, &body).unwrap();
+                    let got = std::fs::read_to_string(&p).unwrap();
+                    assert!(got == body || (got.starts_with(&"x".repeat(4096)) && got.len() < 4200), "读到损坏内容: len={}", got.len());
+                    let _ = &dir2;
+                }
+            }));
+        }
+        for h in hs { h.join().unwrap(); }
+        let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap()
+            .filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n != "x.json").collect();
+        assert!(leftovers.is_empty(), "残留临时文件: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

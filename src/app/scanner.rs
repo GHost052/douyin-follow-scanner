@@ -292,7 +292,7 @@ fn fetch_following_list(state: &Arc<AppState>, session: &mut Session) -> Result<
 fn bulk_unfollowed(db: &crate::infra::db::Db, secs: &[String], ts: Option<i64>) -> Result<(), String> {
     if secs.is_empty() { return Ok(()); }
     let (sql, head) = match ts {
-        Some(_) => ("UPDATE accounts SET unfollowed_at=? WHERE sec_uid IN (", vec![json!(ts.unwrap())]),
+        Some(ts) => ("UPDATE accounts SET unfollowed_at=? WHERE sec_uid IN (", vec![json!(ts)]),
         None => ("UPDATE accounts SET unfollowed_at=NULL WHERE sec_uid IN (", vec![]),
     };
     db.exec("BEGIN")?;
@@ -381,8 +381,7 @@ pub fn run_scan(state: Arc<AppState>, mut session: Session) {
     let t0 = Instant::now(); let (mut i, mut s_stale, mut s_active, mut s_err) = (0i64, 0i64, 0i64, 0i64);
     for row in &queue {
         if state.is_stopped() || !wait_pause(&state) { break; }
-        i += 1; let g = |k: usize| row.get(k).and_then(Value::as_str).unwrap_or("").to_string(); let (sec, _uid, nick, _home, _avatar) = (g(0), g(1), g(2), g(3), g(4));
-        let _ = g(5);
+        i += 1; let g = |k: usize| row.get(k).and_then(Value::as_str).unwrap_or("").to_string(); let (sec, _uid, nick) = (g(0), g(1), g(2));
         state.update(|p| p.current_account = if nick.is_empty() { sec.clone() } else { nick.clone() });
         let mut res = session.fetch_latest(&sec); let mut block_retry = 0;
         while res.blocked {
